@@ -4,423 +4,119 @@ This document describes the architecture, design principles, and key components 
 
 ## Overview
 
-Alko MCP is a server that enables AI assistants (like Claude) to query the Finnish state alcohol retailer Alko's product catalog. It implements the Model Context Protocol (MCP) to expose tools for searching products, checking store availability, and getting recommendations.
+Alko MCP enables AI assistants (Claude, ChatGPT, Gemini, etc.) to query the Finnish state alcohol retailer Alko's product catalog, check real-time store and webshop availability, look up weekly/holiday store hours and nearby locations, search official cocktail & food recipes, and check Vivino wine ratings.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                           Claude Desktop                                 │
-│                    (or other MCP-compatible client)                      │
+│                    MCP Client (Claude / ChatGPT / CLI)                   │
 └───────────────────────────────┬─────────────────────────────────────────┘
-                                │ MCP Protocol (stdio/HTTP)
+                                │ MCP Protocol (STDIO or Streamable HTTP)
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                          Alko MCP Server                                 │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                         MCP Tools Layer                          │   │
-│  │  search_products │ get_product │ get_availability │ list_stores │   │
-│  │  get_store_hours │ get_recommendations │ sync_products          │   │
+│  │                   Tools (12) │ Resources (5) │ Prompts (3)       │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
 │  │                        Services Layer                            │   │
-│  │  FirestoreService │ AlkoScraper │ DataSyncService │ CacheService│   │
+│  │  FirestoreService │ AlkoScraper (REST) │ VivinoScraper │ Cache   │   │
+│  │  DataSyncService                                                 │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
 │  │                        Utilities Layer                           │   │
-│  │    RateLimiter │ ExcelParser │ Logger │ Config                  │   │
+│  │         RateLimiter │ ExcelParser │ Logger │ Config              │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
-└───────────────────────────────┬─────────────────────────────────────────┘
-                                │
-        ┌───────────────────────┼───────────────────────┐
-        ▼                       ▼                       ▼
-┌───────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│   Firestore   │     │    Alko.fi      │     │  Excel Price    │
-│   Database    │     │   (Playwright)  │     │     List        │
-└───────────────┘     └─────────────────┘     └─────────────────┘
+└───────────────┬───────────────────────┬───────────────────────┬─────────┘
+                ▼                       ▼                       ▼
+        ┌───────────────┐     ┌─────────────────┐     ┌─────────────────┐
+        │   Firestore   │     │ Alko.fi JSON    │     │   Vivino.com    │
+        │   Database    │     │ REST APIs       │     │  (Playwright)   │
+        └───────────────┘     └─────────────────┘     └─────────────────┘
 ```
 
 ## Design Principles
 
-### 1. Singleton Pattern for Shared Resources
-All services (Firestore, Scraper, Cache, DataSync) use the singleton pattern to ensure a single instance manages shared resources like database connections and browser instances.
+### 1. Direct JSON API Integration for Alko.fi
+Alko.fi runs on Next.js + Azure AI Search with public JSON REST endpoints. `AlkoScraper` (`src/services/scraper.ts`) calls these endpoints directly via Node `fetch()` with a Chrome `User-Agent`, `RateLimiter`, `ExponentialBackoff`, and `AbortSignal.timeout(30000)` — eliminating Playwright overhead and DOM fragility for all Alko operations.
 
-```typescript
-let firestoreService: FirestoreService | null = null;
+Playwright is used **only** by `VivinoScraper` (`src/services/vivino-scraper.ts`), with isolated per-request `Page` instances and strict HTTPS `vivino.com` URL validation (`validateVivinoUrl`) to prevent SSRF.
 
-export function getFirestoreService(): FirestoreService {
-  if (!firestoreService) {
-    firestoreService = new FirestoreService();
-  }
-  return firestoreService;
-}
-```
+### 2. Stateless HTTP Isolation & Constant-Time Auth
+In HTTP mode (`StreamableHTTPServerTransport`), each incoming request to `/mcp` creates an isolated `McpServer` and transport instance that closes when the HTTP response ends, preventing shared-transport race conditions under concurrent calls. When `API_TOKEN` is set, Bearer tokens are compared with `crypto.timingSafeEqual` (`/health` remains unauthenticated).
 
-### 2. Separation of Concerns
-- **Tools Layer**: Handles MCP protocol, input validation (via Zod schemas), and response formatting
-- **Services Layer**: Contains business logic and data access
-- **Utilities Layer**: Provides cross-cutting concerns (logging, rate limiting, parsing)
+### 3. Multi-Layer Caching
+- **Products:** L1 LRU memory cache (5,000 items, 1h TTL) → L2 Firestore (persistent, enriched fields preserved across syncs)
+- **Search Results:** L1 LRU memory cache (500 queries, 15m TTL) storing full `ProductSearchResult` (`products`, `total`, `hasMore`)
+- **Availability:** L1 LRU memory cache (1,000 products, configurable TTL, default 1h) → L2 Firestore `availability` collection
+- **Live Stores (for geo-search / weekly schedules / pickup points):** 15m LRU cache in `AlkoScraper`
+- **Vivino Ratings:** L1 LRU memory cache (500 items, 1h TTL) → L2 Firestore `vivinoRatings` collection keyed by SHA-256 hash (`toVivinoCacheKey`)
 
-### 3. Graceful Bot Protection Bypass
-The scraper uses Playwright with stealth techniques to ethically access public data:
-- Session establishment via homepage visit
-- Realistic user agent and viewport
-- Rate limiting with random jitter
-- Exponential backoff on errors
+### 4. Automatic Seed Data Loading
+On the first catalog query, `ensureData()` checks if Firestore is empty and automatically batch-loads `data/seed-data.json`. Transient errors are not sticky, allowing recovery on subsequent requests.
 
-### 4. Multi-Layer Caching
-```
-┌──────────────────────────────────────────────────────────┐
-│                     Request Flow                          │
-└──────────────────────────────────────────────────────────┘
-         │
-         ▼
-┌─────────────────┐     ┌─────────────────┐     ┌──────────┐
-│  LRU Memory     │────▶│   Firestore     │────▶│  Alko.fi │
-│  Cache (fast)   │ miss│   (persistent)  │ miss│  Scraper │
-└─────────────────┘     └─────────────────┘     └──────────┘
-    Products: 1hr           Products: ∞         On-demand
-    Searches: 15min         Availability: ∞     Rate limited
-    Availability: 1hr
-```
-
-### 5. Automatic Seed Data Loading
-On first query, if Firestore is empty, the system automatically loads bundled seed data (~12,000 products, ~360 stores) to ensure immediate usability.
-
-### 6. Compact JSON for LLM Efficiency
-Tool responses strip null values and convert Firestore Timestamps to ISO strings to minimize token usage.
+### 5. Compact JSON & Standardized MCP Errors
+Tool responses strip `null` values and serialize Firestore `Timestamp`s to ISO-8601 strings. Tool handlers are wrapped with `wrapToolHandler()` so runtime failures return MCP `{ isError: true, content: [...] }` responses.
 
 ## Component Architecture
 
-### Server Entry Point (`src/server.ts`)
+### MCP Interface (`src/server.ts`, `src/tools/`, `src/resources/`, `src/prompts/`)
 
-The server supports two transport modes:
-- **STDIO** (default): For Claude Desktop integration via JSON-RPC over stdin/stdout
-- **HTTP**: For web-based clients via StreamableHTTPServerTransport
+**Tools (12):**
+| Tool | Source | Purpose |
+|------|--------|---------|
+| `search_products` | Firestore or live `/api/search/product` (`storeId`) | Full-text & filtered product search or live per-store inventory |
+| `get_product` | Firestore + `/api/product-api/products/{id}` | Product details with optional API-enriched metadata |
+| `get_availability` | `/api/product-api/availability/{id}` + `/api/intershop/availability/webshop/{id}` | Real-time physical store stock + online webshop stock |
+| `list_stores` | Firestore or `/api/stores` (`includePickupPoints`) | List stores (and optional pickup points) by city |
+| `get_store_hours` | Firestore + `/api/stores` | Today/tomorrow, specific `date`, weekly & holiday schedules in `Europe/Helsinki` |
+| `find_nearby_stores` | `/api/stores` (cached) | Haversine distance-sorted nearest stores & pickup points |
+| `get_recommendations` | `/api/search/product` (`foodSymbolId`) + Firestore | Official food pairing (32 categories) & occasion recommendations |
+| `get_vivino_rating` | Playwright (`vivino.com`) + Firestore cache | Wine ratings by name/winery or validated URL |
+| `search_recipes` | `/api/content-search` | Official cocktail, mocktail, and food recipes (`fi`/`sv`/`en`) |
+| `sync_products` | `/api/search/product` (paginated `top: 1000`) | Admin: sync ~11,700 products preserving enriched fields |
+| `sync_stores` | `/api/stores` | Admin: sync ~359 stores with coordinates & weekly hours |
+| `get_sync_status` | Firestore `syncLogs` + `products` count | Database freshness check |
 
-```
-┌─────────────────────────────────────────────┐
-│              MCP Server                      │
-│  ┌────────────────┐  ┌────────────────┐    │
-│  │ STDIO Transport│  │ HTTP Transport │    │
-│  │   (default)    │  │   (optional)   │    │
-│  └───────┬────────┘  └───────┬────────┘    │
-│          └───────────┬───────┘              │
-│                      ▼                      │
-│          ┌────────────────────┐             │
-│          │  Tool Registration │             │
-│          │  (8 tools)         │             │
-│          └────────────────────┘             │
-└─────────────────────────────────────────────┘
-```
+**Resources (5):**
+- Static: `alko://catalog/types`, `alko://catalog/food-symbols`, `alko://catalog/beer-types`
+- Templates: `alko://products/{productId}`, `alko://stores/{storeId}`
 
-### Tools Layer (`src/tools/`)
+**Prompts (3):**
+- `sommelier-pairing`, `cocktail-shopping-list`, `party-planner`
 
-Each tool follows a consistent pattern:
+### Alko.fi REST API Endpoints (`src/services/scraper.ts`)
+- `POST /api/search/product?lang=fi` — Full catalog pagination (`top: 1000`), food symbol filtering (`filters: [{ field: "foodSymbolId", value: [...], method: "eq" }]`), and store inventory filtering (`field: "storeId"`)
+- `GET /api/product-api/products/{productId}` — Enriched product metadata (`adjectives`, `marketingUsage`, `classifications`, `certificates`, `communicationCertificates`, `characteristics`, `ingredientsList`, `scales`)
+- `GET /api/product-api/availability/{productId}` — Per-store stock counts, `city`, coordinates, and `openHours`
+- `GET /api/intershop/availability/webshop/{id1}:{id2}:...` — Batch online webshop availability
+- `GET /api/stores?limit=500&skip=0` — All outlets (`outletType: "1"` stores + `outletType: "2"` pickup points), coordinates, 8-day `openHours`, `openHoursException`, and `unobstructured`
+- `POST /api/content-search` — Cocktail/mocktail recipes (`drinkRecipe`), food recipes (`foodRecipe`), and articles (`article`)
 
-```typescript
-// 1. Define Zod schema for input validation
-export const searchProductsSchema = z.object({
-  query: z.string().optional(),
-  limit: z.number().min(1).max(100).default(20),
-  // ...
-});
-
-// 2. Export typed handler function
-export async function searchProducts(input: SearchProductsInput) {
-  await ensureData();  // Auto-load seed data if needed
-  // ... business logic
-}
-```
-
-**Available Tools:**
-| Tool | Purpose |
-|------|---------|
-| `search_products` | Full-text search with filters (type, country, price, alcohol) |
-| `get_product` | Get single product by ID, optionally with scraped enriched data |
-| `get_availability` | Check real-time store stock via web scraping |
-| `list_stores` | List Alko stores, filterable by city |
-| `get_store_hours` | Get opening hours, filter by open now |
-| `get_recommendations` | AI-friendly recommendations based on criteria |
-| `sync_products` | Trigger manual data sync from Excel |
-| `get_sync_status` | Check data freshness |
-
-### Services Layer (`src/services/`)
-
-#### FirestoreService
-Handles all database operations with Firestore:
-- Product CRUD with batch upsert (500 per batch)
-- Text search with relevance scoring (client-side filtering)
-- Store management
-- Availability tracking
-- Sync log management
-
-**Relevance Scoring Algorithm:**
-```
-Score 100: Exact phrase in name     → "Suomi Viina" matches product "Suomi Viina"
-Score  80: All words in name        → "viina suomi" finds same product
-Score  60: Exact phrase in producer
-Score  50: All words in producer
-Score  40: Exact phrase in other field (country, region, type, etc.)
-Score  30: All words in other field
-Score  20: Words across multiple fields
-```
-
-#### AlkoScraper
-Playwright-based web scraper with stealth capabilities:
-
-```
-┌───────────────────────────────────────────────────────────────┐
-│                     Scraping Flow                              │
-└───────────────────────────────────────────────────────────────┘
-        │
-        ▼
-┌───────────────┐     ┌───────────────┐     ┌───────────────┐
-│ Check Memory  │────▶│ Establish     │────▶│ Rate Limit    │
-│ Cache         │ miss│ Session       │     │ (2s + jitter) │
-└───────────────┘     └───────────────┘     └───────────────┘
-                                                    │
-        ┌───────────────────────────────────────────┘
-        ▼
-┌───────────────┐     ┌───────────────┐     ┌───────────────┐
-│ Navigate to   │────▶│ Extract Data  │────▶│ Save to       │
-│ Product Page  │     │ (DOM parsing) │     │ Firestore     │
-└───────────────┘     └───────────────┘     └───────────────┘
-```
-
-**Stealth Techniques:**
-- Removes `navigator.webdriver` property
-- Sets realistic Chrome user agent
-- Uses Finnish locale and Helsinki timezone
-- Handles OneTrust cookie consent
-- Applies exponential backoff on errors
-
-#### DataSyncService
-Orchestrates data synchronization:
-
-```
-┌────────────────────────────────────────────────────────────────┐
-│                    Product Sync Flow                            │
-└────────────────────────────────────────────────────────────────┘
-        │
-        ▼
-┌───────────────┐     ┌───────────────┐     ┌───────────────┐
-│ Download      │────▶│ Parse Excel   │────▶│ Validate      │
-│ Price List    │     │ (xlsx lib)    │     │ Products      │
-└───────────────┘     └───────────────┘     └───────────────┘
-                                                    │
-        ┌───────────────────────────────────────────┘
-        ▼
-┌───────────────┐     ┌───────────────┐
-│ Batch Upsert  │────▶│ Log Sync      │
-│ to Firestore  │     │ Status        │
-└───────────────┘     └───────────────┘
-```
-
-#### CacheService
-LRU (Least Recently Used) in-memory cache:
-
-| Cache Type | Max Size | TTL | Purpose |
-|------------|----------|-----|---------|
-| Products | 5,000 | 1 hour | Individual product lookups |
-| Searches | 500 | 15 min | Search result sets |
-| Stats | 100 | 1 hour | Aggregated statistics |
-
-### Utilities Layer (`src/utils/`)
-
-#### Rate Limiter
-```typescript
-class RateLimiter {
-  // Minimum interval: 2000ms
-  // Jitter: 0-1000ms random
-  throttleWithJitter(): Promise<void>
-}
-
-class ExponentialBackoff {
-  // Base: 2000ms, Max: 60000ms, Factor: 2x
-  // Delays: 2s → 4s → 8s → 16s → 32s → 60s
-  wait(): Promise<void>
-}
-```
-
-#### Excel Parser
-Parses Alko's official price list (30 columns, ~12,000 rows):
-```
-Excel Row → AlkoExcelRow (validated) → Product Entity
-```
-
-## Data Model
-
-### Product Entity
-```typescript
-interface Product {
-  // Identifiers
-  id: string;           // "906458"
-  name: string;         // "Fair & Square Red 2024"
-  ean: string;          // EAN barcode
-
-  // Pricing
-  price: number;        // 11.98 EUR
-  pricePerLiter: number;
-
-  // Classification
-  type: string;         // "punaviinit"
-  subtype: string;      // "Mehevä & Hilloinen"
-  country: string;      // "Ranska"
-  region: string;       // "Bordeaux"
-
-  // Enriched (scraped)
-  tasteProfile: string;
-  foodPairings: string[];
-  ingredients: string;
-
-  // Technical
-  alcoholPercentage: number;
-  sugar: number;
-  acids: number;
-
-  // Metadata
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
-}
-```
-
-### Store Entity
-```typescript
-interface Store {
-  id: string;           // "2736"
-  name: string;         // "Alko Helsinki Kamppi"
-  city: string;         // "HELSINKI"
-  address: string;      // "Urho Kekkosen katu 1"
-  postalCode: string;   // "00100"
-  openingHoursToday: string;    // "9-21" or "SULJETTU"
-  openingHoursTomorrow: string;
-}
-```
-
-### Availability Entity
-```typescript
-interface StoreAvailability {
-  id: string;           // "{productId}_{storeId}"
-  productId: string;
-  storeId: string;
-  storeName: string;
-  quantity: number;     // Stock amount
-  status: 'in_stock' | 'low_stock' | 'out_of_stock';
-  checkedAt: Timestamp;
-}
-```
+### Firestore Service (`src/services/firestore.ts`)
+- Maps `sortBy: 'alcohol'` to Firestore field `alcoholPercentage`.
+- Automatically switches to client-side filtering & sorting when full-text `query`, `region`, `isOrganic`/`isVegan`, `smokiness`, `offset > 0`, or multi-field/mismatched range queries are used — avoiding Firestore composite-index `FAILED_PRECONDITION` errors.
+- Uses bulk `db.getAll(...refs)` (500 docs/batch) in `upsertProducts()` and batched writes in `upsertStores()`.
 
 ## Firestore Collections
 
 ```
 firestore/
-├── products/           # ~12,000 documents
-│   └── {productId}/    # Product data + enriched fields
-├── stores/             # ~360 documents
-│   └── {storeId}/      # Store info + hours
-├── availability/       # Dynamic, scraped on-demand
-│   └── {productId}_{storeId}/
-└── syncLogs/           # Sync operation history
-    └── {logId}/
+├── products/{productId}             # ~11,700 documents (base + cached enriched fields)
+├── stores/{storeId}                 # ~360 documents (location, coordinates, weekly & holiday hours)
+├── availability/{productId}_{storeId} # Dynamic store stock cache
+├── vivinoRatings/{sha256Key}        # Persistent Vivino rating cache
+└── syncLogs/{logId}                 # Product & store sync history
 ```
-
-## Request Flow Examples
-
-### Product Search
-```
-1. Client → search_products(query: "bordeaux red", maxPrice: 20)
-2. Tool validates input with Zod schema
-3. ensureData() checks if Firestore has data
-4. CacheService checks for cached results
-5. FirestoreService.searchProducts() executes:
-   - Fetches up to 15,000 products
-   - Filters client-side (Firestore lacks full-text search)
-   - Scores and ranks by relevance
-   - Returns paginated results
-6. Results cached in LRU cache
-7. Response converted to compact JSON
-```
-
-### Store Availability
-```
-1. Client → get_availability(productId: "906458")
-2. Check memory cache → miss
-3. Check Firestore cache → miss or stale
-4. AlkoScraper.getProductAvailability():
-   - Establish session (visit homepage)
-   - Rate limit (2s + jitter)
-   - Navigate to product page
-   - Click availability panel
-   - Extract store stock from DOM
-5. Save to Firestore
-6. Cache in memory
-7. Return to client
-```
-
-## Error Handling
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Error Handling Strategy                   │
-└─────────────────────────────────────────────────────────────┘
-
-Scraper Errors:
-├── Network Error → Exponential backoff (2s → 4s → 8s → ...)
-├── Bot Detection → Reset session, retry
-├── Timeout → Log and return partial results
-└── Parse Error → Log warning, skip element
-
-Database Errors:
-├── Connection Failed → Retry with backoff
-├── Quota Exceeded → Log error, return cached data
-└── Document Not Found → Return null (expected case)
-
-Sync Errors:
-├── Excel Download Failed → Log to syncLogs, return error
-├── Parse Error → Skip invalid rows, log count
-└── Batch Write Failed → Retry current batch
-```
-
-## Configuration
-
-Environment variables loaded via `src/config.ts`:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | 8080 | HTTP server port |
-| `NODE_ENV` | development | Environment mode |
-| `GOOGLE_CLOUD_PROJECT` | alko-mcp-dev (emulator) | GCP project ID |
-| `FIRESTORE_EMULATOR_HOST` | - | Use Firestore emulator |
-| `SCRAPE_RATE_LIMIT_MS` | 2000 | Min delay between scrapes |
-| `SCRAPE_CACHE_TTL_MS` | 3600000 | Scrape cache TTL (1 hour) |
 
 ## Testing Strategy
 
 ```
 tests/
-├── unit/                    # Fast, isolated tests
-│   ├── excel-parser.test.ts # Parse validation
-│   ├── rate-limiter.test.ts # Timing logic
-│   └── search-products.test.ts  # 6000+ product fixtures
-└── integration/             # Tool handler tests
-    ├── tools.test.ts        # Mock Firestore
-    └── store-hours.test.ts  # Opening hours logic
+├── unit/                          # Fast isolated tests (parsers, search relevance, food symbols, rate limiter, Vivino security)
+├── integration/                   # Tool handler tests with mocked Firestore & services (tools, store hours)
+├── e2e/                           # Live E2E tests against real Alko.fi APIs, Vivino.com, and MCP STDIO/HTTP transports
+└── fixtures/                      # Real + 6,000 generated product fixtures
 ```
 
-Total: 97 tests covering parsing, search relevance, rate limiting, and tool handlers.
-
-## Deployment Considerations
-
-### Local Development
-```bash
-# Start Firestore emulator
-gcloud emulators firestore start --host-port=localhost:8081
-
-# Server auto-loads seed data on first query
-FIRESTORE_EMULATOR_HOST=localhost:8081 npm run dev
-```
-
-### Production
-- Deploy to Cloud Run or similar
-- Use real Firestore database
-- Set up scheduled sync (cron) for daily price list updates
-- Configure appropriate rate limits for scraping
+- `npm run test:run`: 10 files, 272 offline unit & integration tests
+- `npm run test:e2e`: 2 files, 14 live E2E tests

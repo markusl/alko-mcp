@@ -17,8 +17,8 @@ This guide covers deploying the Alko MCP server to Google Cloud Run with Firesto
 │  │                Cloud Run (alko-mcp)                          │   │
 │  │  ┌─────────────────────────────────────────────────────┐    │   │
 │  │  │              Alko MCP Server                         │    │   │
-│  │  │   • Streamable HTTP Transport                        │    │   │
-│  │  │   • Playwright (for scraping)                        │    │   │
+│  │  │   • Streamable HTTP Transport (isolated per req)     │    │   │
+│  │  │   • Alko JSON REST APIs (fetch) + Playwright (Vivino)│    │   │
 │  │  │   • Auto-loads seed data if DB empty                 │    │   │
 │  │  └─────────────────────────────────────────────────────┘    │   │
 │  └─────────────────────────────────────────────────────────────┘   │
@@ -58,9 +58,9 @@ gcloud services enable \
   cloudbuild.googleapis.com
 ```
 
-## Cloud Run Requirements for Playwright
+## Cloud Run Requirements for Playwright (Vivino Ratings)
 
-This server uses Playwright for web scraping, which requires specific Cloud Run configuration:
+All Alko.fi endpoints use lightweight native `fetch()` JSON APIs, while Playwright/Chromium is still used for `get_vivino_rating` (Vivino.com). If you enable Vivino ratings in production, configure Cloud Run for Chromium:
 
 | Requirement | Value | Reason |
 |-------------|-------|--------|
@@ -694,12 +694,11 @@ open "https://console.cloud.google.com/run/detail/europe-north1/alko-mcp/logs"
 
 ### Health Check
 
-The server exposes a `/health` endpoint:
+The server exposes an unauthenticated `/health` endpoint (even when `API_TOKEN` is configured):
 
 ```bash
-# Check health (requires auth)
-curl -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-  https://alko-mcp-xxxxx-xx.a.run.app/health
+# Check health (no API_TOKEN required; pass GCP identity token only if Cloud Run IAM is enabled)
+curl https://alko-mcp-xxxxx-xx.a.run.app/health
 ```
 
 ### Metrics

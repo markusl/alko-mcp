@@ -189,6 +189,7 @@ export type SmokinessLevel = 0 | 1 | 2 | 3 | 4;
  */
 export interface ProductSearchFilters {
   query?: string;
+  storeId?: string;
   type?: string;
   country?: string;
   region?: string;

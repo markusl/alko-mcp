@@ -4,6 +4,7 @@ export * from './availability.js';
 export * from './seed-data.js';
 export * from './vivino.js';
 export * from './food-symbols.js';
+export * from './recipe.js';
 
 import { Timestamp } from '@google-cloud/firestore';
 

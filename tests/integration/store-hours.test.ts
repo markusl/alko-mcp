@@ -313,4 +313,31 @@ describe('Store Hours Tool - Bug Fixes', () => {
     });
   });
 
+  describe('Weekly & holiday opening hours', () => {
+    it('should return hoursForDate preferring holidayExceptions over weeklyHours', async () => {
+      const storeWithSchedule: Store = {
+        ...mockStores[0],
+        weeklyHours: [
+          { date: '2026-12-19', hours: '9-18' },
+          { date: '2026-12-20', hours: 'Kiinni' },
+        ],
+        holidayExceptions: [{ date: '2026-12-20', hours: '10-18' }],
+        accessibility: 'Esteetön',
+      };
+      mockFirestoreService.listStores.mockResolvedValue([storeWithSchedule]);
+
+      const result = await getStoreHours({
+        date: '2026-12-20',
+        includeWeekly: true,
+        limit: 20,
+      });
+
+      expect(result.requestedDate).toBe('2026-12-20');
+      expect(result.stores[0].hoursForDate).toBe('10-18');
+      expect(result.stores[0].weeklyHours).toHaveLength(2);
+      expect(result.stores[0].holidayExceptions).toEqual([{ date: '2026-12-20', hours: '10-18' }]);
+      expect(result.stores[0].accessibility).toBe('Esteetön');
+    });
+  });
+
 });

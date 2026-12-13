@@ -22,12 +22,25 @@ export interface StoreAvailability {
 }
 
 /**
+ * Online webshop availability for a product
+ */
+export interface WebshopAvailability {
+  buyable: boolean;
+  inStore: boolean;
+  estimatedAvailabilityAmount: number;
+  estimatedAvailabilityDate: string | null;
+  hasSupplierStock: boolean;
+  availabilityColor: string | null;
+}
+
+/**
  * Availability check result
  */
 export interface AvailabilityResult {
   productId: string;
   productName: string;
   stores: StoreAvailability[];
+  webshop?: WebshopAvailability | null;
   checkedAt: Date;
   fromCache: boolean;
 }

@@ -2,9 +2,9 @@ import { z } from 'zod';
 import { Timestamp } from '@google-cloud/firestore';
 import { getFirestoreService } from '../services/firestore.js';
 import { getDataSyncService, ensureData } from '../services/data-sync.js';
-import { formatHelsinkiDate } from '../services/scraper.js';
+import { formatHelsinkiDate, getAlkoScraper } from '../services/scraper.js';
 import { logger } from '../utils/logger.js';
-import type { Store } from '../types/index.js';
+import type { Store, DailyOpeningHours } from '../types/index.js';
 
 /**
  * Get store hours tool schema
@@ -14,6 +14,16 @@ export const getStoreHoursSchema = z.object({
   storeName: z.string().optional().describe('Search by store name (partial match, e.g., "Kamppi" or "Helsinki Arkadia")'),
   city: z.string().optional().describe('Filter by city name (e.g., "Helsinki", "Tampere")'),
   openNow: z.boolean().optional().describe('Filter to only show stores currently open'),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format')
+    .optional()
+    .describe('Look up opening hours for a specific date (YYYY-MM-DD) within the upcoming week or holiday schedule'),
+  includeWeekly: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe('Include full 7-8 day weekly opening hours and holiday exceptions for each store'),
   limit: z.number().min(1).max(100).default(20).describe('Maximum number of stores to return'),
 });
 
@@ -76,6 +86,17 @@ export function isStoreDataStale(store: Store, now: Date = new Date()): boolean 
 }
 
 /**
+ * Look up opening hours for a specific YYYY-MM-DD date from holiday exceptions or weekly schedule
+ */
+function lookupHoursForDate(store: Store, dateStr: string): string | null {
+  const exception = store.holidayExceptions?.find((h) => h.date === dateStr);
+  if (exception) return exception.hours;
+  const scheduled = store.weeklyHours?.find((h) => h.date === dateStr);
+  if (scheduled) return scheduled.hours;
+  return null;
+}
+
+/**
  * Get store opening hours
  */
 export async function getStoreHours(input: GetStoreHoursInput): Promise<{
@@ -87,7 +108,12 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     openingHoursToday: string | null;
     openingHoursTomorrow: string | null;
     isOpenNow: boolean;
+    hoursForDate?: string | null;
+    weeklyHours?: DailyOpeningHours[];
+    holidayExceptions?: DailyOpeningHours[];
+    accessibility?: string | null;
   }>;
+  requestedDate?: string;
   currentTime: string;
   dataAsOf: string | null;
   refreshed: boolean;
@@ -156,6 +182,19 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     }
   }
 
+  // If weekly hours or a specific future date was requested, enrich any stores missing weeklyHours from live /api/stores
+  const wantsWeekly = Boolean(input.includeWeekly || input.date);
+  if (wantsWeekly && stores.length > 0 && stores.some((s) => !s.weeklyHours || s.weeklyHours.length === 0)) {
+    try {
+      const scraper = getAlkoScraper();
+      const liveStores = await scraper.fetchStores({ includePickupPoints: false, persist: false });
+      const liveById = new Map(liveStores.map((s) => [s.id, s]));
+      stores = stores.map((s) => liveById.get(s.id) || s);
+    } catch (error) {
+      logger.warn('Failed to enrich stores with weekly hours from /api/stores', { error });
+    }
+  }
+
   const now = new Date();
   const isDataStale = stores.length > 0 && stores.some((s) => isStoreDataStale(s, now));
 
@@ -176,10 +215,22 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     }
   }
 
-  // Map to result format with isOpenNow
+  // Map to result format with isOpenNow (and optional date / weekly / holiday schedules)
   let results = stores.map((store) => {
     const storeIsStale = isStoreDataStale(store, now);
-    return {
+    const entry: {
+      id: string;
+      name: string;
+      city: string;
+      address: string;
+      openingHoursToday: string | null;
+      openingHoursTomorrow: string | null;
+      isOpenNow: boolean;
+      hoursForDate?: string | null;
+      weeklyHours?: DailyOpeningHours[];
+      holidayExceptions?: DailyOpeningHours[];
+      accessibility?: string | null;
+    } = {
       id: store.id,
       name: store.name,
       city: store.city,
@@ -188,6 +239,17 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
       openingHoursTomorrow: storeIsStale ? null : store.openingHoursTomorrow,
       isOpenNow: storeIsStale ? false : isStoreOpenNow(store.openingHoursToday, now),
     };
+
+    if (input.date) {
+      entry.hoursForDate = lookupHoursForDate(store, input.date);
+    }
+    if (input.includeWeekly) {
+      if (store.weeklyHours) entry.weeklyHours = store.weeklyHours;
+      if (store.holidayExceptions) entry.holidayExceptions = store.holidayExceptions;
+      if (store.accessibility) entry.accessibility = store.accessibility;
+    }
+
+    return entry;
   });
 
   if (input.openNow) {
@@ -211,6 +273,7 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
 
   return {
     stores: results,
+    ...(input.date ? { requestedDate: input.date } : {}),
     currentTime,
     dataAsOf,
     refreshed,

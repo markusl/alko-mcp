@@ -30,7 +30,7 @@ describe('Live E2E: MCP Server Transports', () => {
     }
   });
 
-  it('handles STDIO initialize and tools/list with all 9 tools', async () => {
+  it('handles STDIO initialize, tools/list (12 tools), resources, and prompts', async () => {
     const proc = spawn('node', [SERVER_ENTRY], {
       env: {
         ...process.env,
@@ -48,8 +48,8 @@ describe('Live E2E: MCP Server Transports', () => {
     try {
       await new Promise((r) => setTimeout(r, 600));
 
-      proc.stdin.write(
-        JSON.stringify({
+      const requests = [
+        {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
@@ -58,20 +58,26 @@ describe('Live E2E: MCP Server Transports', () => {
             capabilities: {},
             clientInfo: { name: 'e2e-test', version: '1.0.0' },
           },
-        }) + '\n'
-      );
-
-      proc.stdin.write(
-        JSON.stringify({
+        },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        { jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} },
+        { jsonrpc: '2.0', id: 4, method: 'resources/templates/list', params: {} },
+        { jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'alko://catalog/food-symbols' } },
+        { jsonrpc: '2.0', id: 6, method: 'prompts/list', params: {} },
+        {
           jsonrpc: '2.0',
-          id: 2,
-          method: 'tools/list',
-          params: {},
-        }) + '\n'
-      );
+          id: 7,
+          method: 'prompts/get',
+          params: { name: 'sommelier-pairing', arguments: { dish: 'grilled salmon', city: 'Helsinki' } },
+        },
+      ];
+
+      for (const req of requests) {
+        proc.stdin.write(JSON.stringify(req) + '\n');
+      }
 
       const deadline = Date.now() + 5000;
-      while (Date.now() < deadline && stdout.trim().split('\n').filter(Boolean).length < 2) {
+      while (Date.now() < deadline && stdout.trim().split('\n').filter(Boolean).length < requests.length) {
         await new Promise((r) => setTimeout(r, 100));
       }
 
@@ -81,14 +87,16 @@ describe('Live E2E: MCP Server Transports', () => {
         .filter(Boolean)
         .map((line) => JSON.parse(line));
 
-      expect(messages.length).toBeGreaterThanOrEqual(2);
-      const initMsg = messages.find((m) => m.id === 1);
-      const listMsg = messages.find((m) => m.id === 2);
+      expect(messages.length).toBeGreaterThanOrEqual(requests.length);
+      const byId = (id: number) => messages.find((m) => m.id === id);
 
-      expect(initMsg?.result?.serverInfo?.name).toBe('alko-mcp');
-      expect(listMsg?.result?.tools).toHaveLength(9);
+      // 1. Server info
+      expect(byId(1)?.result?.serverInfo?.name).toBe('alko-mcp');
 
-      const toolNames = listMsg.result.tools.map((t: { name: string }) => t.name);
+      // 2. All 12 tools
+      const tools = byId(2)?.result?.tools || [];
+      expect(tools).toHaveLength(12);
+      const toolNames = tools.map((t: { name: string }) => t.name);
       expect(toolNames).toEqual(
         expect.arrayContaining([
           'search_products',
@@ -96,12 +104,54 @@ describe('Live E2E: MCP Server Transports', () => {
           'get_availability',
           'list_stores',
           'get_store_hours',
+          'find_nearby_stores',
           'get_recommendations',
           'get_vivino_rating',
+          'search_recipes',
           'sync_products',
+          'sync_stores',
           'get_sync_status',
         ])
       );
+
+      // 3. Static MCP resources
+      const resources = byId(3)?.result?.resources || [];
+      expect(resources.map((r: { uri: string }) => r.uri)).toEqual(
+        expect.arrayContaining([
+          'alko://catalog/types',
+          'alko://catalog/food-symbols',
+          'alko://catalog/beer-types',
+        ])
+      );
+
+      // 4. Resource templates
+      const templates = byId(4)?.result?.resourceTemplates || [];
+      expect(templates.map((t: { uriTemplate: string }) => t.uriTemplate)).toEqual(
+        expect.arrayContaining([
+          'alko://products/{productId}',
+          'alko://stores/{storeId}',
+        ])
+      );
+
+      // 5. Read food-symbols resource -> 32 symbols
+      const foodResourceText = byId(5)?.result?.contents?.[0]?.text;
+      const foodSymbols = JSON.parse(foodResourceText);
+      expect(foodSymbols).toHaveLength(32);
+
+      // 6. MCP prompts
+      const prompts = byId(6)?.result?.prompts || [];
+      expect(prompts.map((p: { name: string }) => p.name)).toEqual(
+        expect.arrayContaining([
+          'sommelier-pairing',
+          'cocktail-shopping-list',
+          'party-planner',
+        ])
+      );
+
+      // 7. Get sommelier-pairing prompt
+      const promptText = byId(7)?.result?.messages?.[0]?.content?.text || '';
+      expect(promptText).toContain('grilled salmon');
+      expect(promptText).toContain('Helsinki');
     } finally {
       proc.kill('SIGTERM');
     }

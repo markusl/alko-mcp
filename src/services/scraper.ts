@@ -4,7 +4,17 @@ import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { RateLimiter, ExponentialBackoff } from '../utils/rate-limiter.js';
 import { getFoodSymbolName } from '../types/food-symbols.js';
-import type { Product, Store, StoreAvailability, AvailabilityResult } from '../types/index.js';
+import type {
+  Product,
+  Store,
+  DailyOpeningHours,
+  StoreAvailability,
+  WebshopAvailability,
+  AvailabilityResult,
+  AlkoRecipe,
+  RecipeContentType,
+  RecipeSearchResult,
+} from '../types/index.js';
 import { getFirestoreService } from './firestore.js';
 
 const ALKO_BASE_URL = 'https://www.alko.fi';
@@ -105,15 +115,76 @@ export interface StoreApiItem {
   city: string;
   openDays?: string[];
   openHours?: Array<{ hours: string; date: string }>;
+  openHoursException?: Array<{ hours: string; date: string }>;
   outletType: string; // "1" = Alko store, "2" = pickup point
   latitude?: number;
   longitude?: number;
+  unobstructured?: string;
   open?: boolean;
 }
 
 export interface StoresApiResponse {
   data: StoreApiItem[];
   totalAmount: number;
+}
+
+/**
+ * Response from Alko's webshop availability API:
+ * GET /api/intershop/availability/webshop/{id1}:{id2}:...
+ */
+export interface WebshopAvailabilityApiElement {
+  sku?: string;
+  buyable?: boolean;
+  inStore?: boolean;
+  estimatedAvailabilityAmount?: number;
+  estimatedAvailabilityDate?: string | null;
+  hasSupplierStock?: boolean;
+  availabilityColor?: string | null;
+}
+
+export interface WebshopAvailabilityApiResponse {
+  success?: boolean;
+  elements?: WebshopAvailabilityApiElement[];
+}
+
+/**
+ * Response item from Alko's content search API (recipes & articles):
+ * POST /api/content-search
+ */
+export interface ContentSearchApiItem {
+  id?: string;
+  contentType?: string;
+  locale?: string;
+  title?: string;
+  slugId?: string;
+  fullSlugPath?: string;
+  introductionTextHtml?: string | null;
+  ingredientsTextHtml?: string | null;
+  mainText?: string | null;
+  teaserText?: string | null;
+  tags?: string[];
+  filterDrinkType?: string[];
+  filterDrink?: string[];
+  filterDrinkSeason?: string[];
+  filterDrinkUsage?: string[];
+  filterDiet?: string[];
+  filterFoodSymbol?: string[];
+  filterDishType?: string[];
+  filterSeason?: string[];
+  preparationTime?: {
+    activeTimeToCook?: number | null;
+    passiveTimeToCook?: number | null;
+    time?: number | null;
+  } | null;
+  mainImage?: {
+    contentfulUrl?: string | null;
+    cloudinaryUrl?: string | null;
+  } | null;
+}
+
+export interface ContentSearchApiResponse {
+  '@odata.count'?: number;
+  value?: ContentSearchApiItem[];
 }
 
 /**
@@ -317,13 +388,147 @@ export function parseProductApiResponse(apiResponse: ProductApiResponse | null):
 }
 
 /**
+ * Parse Alko's webshop availability API response into a Map<productId, WebshopAvailability>.
+ * Exported for testing.
+ */
+export function parseWebshopAvailabilityResponse(
+  apiResponse: WebshopAvailabilityApiResponse | null | undefined
+): Map<string, WebshopAvailability> {
+  const map = new Map<string, WebshopAvailability>();
+  if (!apiResponse || !Array.isArray(apiResponse.elements)) {
+    return map;
+  }
+
+  for (const el of apiResponse.elements) {
+    if (!el.sku) continue;
+    map.set(el.sku, {
+      buyable: Boolean(el.buyable),
+      inStore: Boolean(el.inStore),
+      estimatedAvailabilityAmount:
+        typeof el.estimatedAvailabilityAmount === 'number' ? el.estimatedAvailabilityAmount : 0,
+      estimatedAvailabilityDate: el.estimatedAvailabilityDate || null,
+      hasSupplierStock: Boolean(el.hasSupplierStock),
+      availabilityColor: el.availabilityColor || null,
+    });
+  }
+
+  return map;
+}
+
+/**
+ * Strip HTML tags and decode common entities to clean text
+ */
+function stripHtml(html: string | null | undefined): string | null {
+  if (!html) return null;
+  const text = html
+    .replace(/<\/?(?:p|div|br|li|ul|ol|h[1-6])[^>]*>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text || null;
+}
+
+/**
+ * Extract list items from HTML (e.g., ingredientsTextHtml <ul><li>...</li></ul>)
+ */
+function extractHtmlListItems(html: string | null | undefined): string[] {
+  if (!html) return [];
+  const items: string[] = [];
+  const liRegex = /<li[^>]*>([\s\S]*?)<\/li>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = liRegex.exec(html)) !== null) {
+    const cleaned = stripHtml(match[1]);
+    if (cleaned) {
+      items.push(cleaned);
+    }
+  }
+  if (items.length === 0) {
+    const fallback = stripHtml(html);
+    if (fallback) items.push(fallback);
+  }
+  return items;
+}
+
+/**
+ * Parse a content-search API item into an AlkoRecipe entity.
+ * Exported for testing.
+ */
+export function parseRecipeItem(item: ContentSearchApiItem): AlkoRecipe | null {
+  if (!item.id || !item.title) {
+    return null;
+  }
+
+  const contentType: RecipeContentType =
+    item.contentType === 'drinkRecipe' || item.contentType === 'foodRecipe'
+      ? item.contentType
+      : 'article';
+
+  const locale = item.locale || 'fi-FI';
+  const langPrefix = locale.startsWith('sv') ? 'sv' : locale.startsWith('en') ? 'en' : 'fi';
+  const slug = (item.fullSlugPath || item.slugId || '').replace(/^\/+/, '');
+  const section =
+    contentType === 'article'
+      ? ''
+      : langPrefix === 'sv'
+        ? 'recept/'
+        : langPrefix === 'en'
+          ? 'recipes/'
+          : 'reseptit/';
+  const url = slug ? `${ALKO_BASE_URL}/${langPrefix}/${section}${slug}` : `${ALKO_BASE_URL}/${langPrefix}`;
+
+  const rawImage = item.mainImage?.cloudinaryUrl || item.mainImage?.contentfulUrl || null;
+  const imageUrl = rawImage
+    ? rawImage.startsWith('//')
+      ? `https:${rawImage}`
+      : rawImage
+    : null;
+
+  const prepTimeMinutes =
+    item.preparationTime?.activeTimeToCook ??
+    item.preparationTime?.time ??
+    null;
+
+  const seasons = [
+    ...(item.filterDrinkSeason || []),
+    ...(item.filterSeason || []),
+  ];
+
+  return {
+    id: item.id,
+    contentType,
+    locale,
+    title: item.title.trim(),
+    slug,
+    url,
+    introduction: stripHtml(item.introductionTextHtml) || stripHtml(item.teaserText) || stripHtml(item.mainText),
+    ingredients: extractHtmlListItems(item.ingredientsTextHtml),
+    drinkTypes: item.filterDrinkType || [],
+    drinkCategories: item.filterDrink || [],
+    seasons: [...new Set(seasons)],
+    usages: item.filterDrinkUsage || [],
+    diets: item.filterDiet || [],
+    foodSymbols: item.filterFoodSymbol || [],
+    dishTypes: item.filterDishType || [],
+    prepTimeMinutes: typeof prepTimeMinutes === 'number' ? prepTimeMinutes : null,
+    imageUrl,
+    tags: item.tags || [],
+  };
+}
+
+/**
  * Parse Alko's stores API response into Store entities.
- * Filters to physical Alko stores (outletType === "1").
+ * By default filters to physical Alko stores (outletType === "1").
+ * Set includePickupPoints=true to include pickup points (outletType === "2").
  * Exported for testing.
  */
 export function parseStoresApiResponse(
   apiData: StoreApiItem[],
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  includePickupPoints: boolean = false
 ): Store[] {
   if (!Array.isArray(apiData)) {
     return [];
@@ -334,14 +539,41 @@ export function parseStoresApiResponse(
   const tomorrowStr = formatHelsinkiDate(tomorrowDate);
   const now = Timestamp.now();
 
+  const normalizeSchedule = (
+    entries?: Array<{ hours: string; date: string }>
+  ): DailyOpeningHours[] | undefined => {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return undefined;
+    }
+    const normalized: DailyOpeningHours[] = [];
+    for (const entry of entries) {
+      const hours = normalizeOpeningHours(entry.hours);
+      if (entry.date && hours) {
+        normalized.push({ date: entry.date, hours });
+      }
+    }
+    return normalized.length > 0 ? normalized : undefined;
+  };
+
   return apiData
-    .filter((item) => item.id && item.name && (!item.outletType || item.outletType === '1'))
+    .filter((item) => {
+      if (!item.id || !item.name) return false;
+      if (includePickupPoints) return true;
+      return !item.outletType || item.outletType === '1';
+    })
     .map((item) => {
       const rawName = item.name.trim();
-      const name = rawName.toLowerCase().startsWith('alko ') ? rawName : `Alko ${rawName}`;
+      const outletType: '1' | '2' = item.outletType === '2' ? '2' : '1';
+      const name =
+        outletType === '2' || rawName.toLowerCase().startsWith('alko ')
+          ? rawName
+          : `Alko ${rawName}`;
 
-      const todayEntry = item.openHours?.find((h) => h.date === todayStr);
-      const tomorrowEntry = item.openHours?.find((h) => h.date === tomorrowStr);
+      const weeklyHours = normalizeSchedule(item.openHours);
+      const holidayExceptions = normalizeSchedule(item.openHoursException);
+
+      const todayEntry = weeklyHours?.find((h) => h.date === todayStr);
+      const tomorrowEntry = weeklyHours?.find((h) => h.date === tomorrowStr);
 
       const openingHoursToday = normalizeOpeningHours(
         todayEntry?.hours ?? item.openDays?.[0] ?? null
@@ -367,6 +599,10 @@ export function parseStoresApiResponse(
         email: null,
         openingHoursToday,
         openingHoursTomorrow,
+        outletType,
+        weeklyHours,
+        holidayExceptions,
+        accessibility: item.unobstructured?.trim() || null,
         updatedAt: now,
       };
     });
@@ -476,6 +712,7 @@ export class AlkoScraper {
   private rateLimiter: RateLimiter;
   private backoff: ExponentialBackoff;
   private cache: LRUCache<string, AvailabilityResult>;
+  private storesCache: LRUCache<string, Store[]>;
   private firestore = getFirestoreService();
 
   constructor() {
@@ -484,6 +721,10 @@ export class AlkoScraper {
     this.cache = new LRUCache<string, AvailabilityResult>({
       max: 1000,
       ttl: config.scrapeCacheTtlMs,
+    });
+    this.storesCache = new LRUCache<string, Store[]>({
+      max: 4,
+      ttl: 15 * 60 * 1000, // 15 minutes
     });
   }
 
@@ -541,8 +782,29 @@ export class AlkoScraper {
   }
 
   /**
-   * Get store availability for a product via Alko's availability JSON API:
-   * GET /api/product-api/availability/{productId}
+   * Fetch online webshop availability for one or more product IDs via:
+   * GET /api/intershop/availability/webshop/{id1}:{id2}:...
+   */
+  async getWebshopAvailability(
+    productIds: string[]
+  ): Promise<Map<string, WebshopAvailability>> {
+    const cleanIds = productIds.map((id) => id.trim()).filter(Boolean);
+    if (cleanIds.length === 0) {
+      return new Map();
+    }
+
+    const joined = cleanIds.map((id) => encodeURIComponent(id)).join(':');
+    const apiData = await this.fetchAlkoJson<WebshopAvailabilityApiResponse>(
+      `/api/intershop/availability/webshop/${joined}`,
+      { skipRateLimit: true }
+    );
+    return parseWebshopAvailabilityResponse(apiData);
+  }
+
+  /**
+   * Get store and webshop availability for a product via Alko's JSON APIs:
+   * - GET /api/product-api/availability/{productId}
+   * - GET /api/intershop/availability/webshop/{productId}
    */
   async getProductAvailability(
     productId: string,
@@ -557,16 +819,24 @@ export class AlkoScraper {
     logger.info(`Fetching availability for product ${productId} via API`);
 
     try {
-      const apiData = await this.fetchAlkoJson<AvailabilityApiResponse[]>(
-        `/api/product-api/availability/${encodeURIComponent(productId)}`
-      );
+      const [apiData, webshopMap] = await Promise.all([
+        this.fetchAlkoJson<AvailabilityApiResponse[]>(
+          `/api/product-api/availability/${encodeURIComponent(productId)}`
+        ),
+        this.getWebshopAvailability([productId]).catch((err) => {
+          logger.warn(`Failed to fetch webshop availability for ${productId}`, { error: err });
+          return new Map<string, WebshopAvailability>();
+        }),
+      ]);
 
       const stores = parseAvailabilityApiResponse(productId, apiData);
+      const webshop = webshopMap.get(productId) ?? null;
 
       const result: AvailabilityResult = {
         productId,
         productName: productName || productId,
         stores,
+        webshop,
         checkedAt: new Date(),
         fromCache: false,
       };
@@ -578,7 +848,9 @@ export class AlkoScraper {
       }
 
       this.backoff.reset();
-      logger.info(`Found availability in ${stores.length} stores for product ${productId}`);
+      logger.info(`Found availability in ${stores.length} stores for product ${productId}`, {
+        webshopBuyable: webshop?.buyable,
+      });
 
       return result;
     } catch (error) {
@@ -652,11 +924,24 @@ export class AlkoScraper {
   }
 
   /**
-   * Fetch all Alko stores from Alko's stores JSON API:
-   * GET /api/stores?limit=500&skip=0
+   * Fetch all Alko stores (and optionally pickup points) from /api/stores.
+   * Uses a 15-minute memory cache when persist=false.
    */
-  async scrapeStores(): Promise<Store[]> {
-    logger.info('Fetching Alko stores via /api/stores');
+  async fetchStores(options: {
+    includePickupPoints?: boolean;
+    persist?: boolean;
+  } = {}): Promise<Store[]> {
+    const { includePickupPoints = false, persist = false } = options;
+    const cacheKey = includePickupPoints ? 'all' : 'stores_only';
+
+    if (!persist) {
+      const cached = this.storesCache.get(cacheKey);
+      if (cached) {
+        return cached;
+      }
+    }
+
+    logger.info('Fetching Alko stores via /api/stores', { includePickupPoints });
 
     try {
       const allItems: StoreApiItem[] = [];
@@ -678,18 +963,161 @@ export class AlkoScraper {
         skip += pageSize;
       }
 
-      const stores = parseStoresApiResponse(allItems);
-      logger.info(`Parsed ${stores.length} Alko stores from ${allItems.length} outlets`);
+      const storesOnly = parseStoresApiResponse(allItems, new Date(), false);
+      const allOutlets = parseStoresApiResponse(allItems, new Date(), true);
 
-      if (stores.length > 0) {
-        await this.firestore.upsertStores(stores);
-        logger.info(`Saved ${stores.length} stores to Firestore`);
+      this.storesCache.set('stores_only', storesOnly);
+      this.storesCache.set('all', allOutlets);
+
+      const selected = includePickupPoints ? allOutlets : storesOnly;
+      logger.info(`Parsed ${selected.length} Alko outlets from ${allItems.length} raw items`);
+
+      if (persist && storesOnly.length > 0) {
+        await this.firestore.upsertStores(storesOnly);
+        logger.info(`Saved ${storesOnly.length} stores to Firestore`);
       }
 
       this.backoff.reset();
-      return stores;
+      return selected;
     } catch (error) {
       logger.error('Failed to fetch stores', { error });
+      await this.backoff.wait();
+      throw error;
+    }
+  }
+
+  /**
+   * Fetch all physical Alko stores from /api/stores and persist to Firestore
+   */
+  async scrapeStores(): Promise<Store[]> {
+    return this.fetchStores({ includePickupPoints: false, persist: true });
+  }
+
+  /**
+   * Search products currently in stock at a specific Alko store via:
+   * POST /api/search/product?lang=fi with storeId filter
+   */
+  async searchStoreProducts(options: {
+    storeId: string;
+    query?: string;
+    limit?: number;
+  }): Promise<{ products: Product[]; total: number }> {
+    const { storeId, query, limit = 200 } = options;
+    logger.info(`Searching products in stock at store ${storeId}`, { query, limit });
+
+    try {
+      const top = Math.min(Math.max(limit, 1), 1000);
+      const body: Record<string, unknown> = {
+        filters: [
+          {
+            field: 'storeId',
+            value: [storeId],
+            method: 'eq',
+          },
+        ],
+        skip: 0,
+        top,
+      };
+      if (query?.trim()) {
+        body.search = query.trim();
+      }
+
+      const response = await this.fetchAlkoJson<SearchProductApiResponse>(
+        '/api/search/product?lang=fi',
+        { method: 'POST', body }
+      );
+
+      const products = (response.value || []).map((item) => parseSearchProductToProduct(item));
+      const total = typeof response['@odata.count'] === 'number' ? response['@odata.count'] : products.length;
+
+      this.backoff.reset();
+      logger.info(`Found ${total} products in stock at store ${storeId} (returned ${products.length})`);
+
+      return { products, total };
+    } catch (error) {
+      logger.error(`Failed to search store ${storeId} products`, { error });
+      await this.backoff.wait();
+      throw error;
+    }
+  }
+
+  /**
+   * Search Alko's official cocktail, mocktail, and food recipes via:
+   * POST /api/content-search
+   */
+  async searchRecipes(options: {
+    query?: string;
+    type?: 'drink' | 'food' | 'article' | 'all';
+    drinkType?: string;
+    locale?: 'fi' | 'sv' | 'en';
+    limit?: number;
+  }): Promise<RecipeSearchResult> {
+    const { query, type = 'all', drinkType, locale = 'fi', limit = 10 } = options;
+    const localeMap: Record<'fi' | 'sv' | 'en', string> = {
+      fi: 'fi-FI',
+      sv: 'sv-FI',
+      en: 'en-US',
+    };
+    const apiLocale = localeMap[locale];
+
+    // If user didn't pass a text query but passed drinkType (e.g., "Mocktail"), use it as search hint
+    const searchTerm = query?.trim() || drinkType?.trim() || '';
+    const fetchTop = Math.min(Math.max(limit * 5, 40), 100);
+
+    logger.info('Searching Alko recipes via /api/content-search', {
+      searchTerm,
+      type,
+      drinkType,
+      locale: apiLocale,
+    });
+
+    try {
+      const response = await this.fetchAlkoJson<ContentSearchApiResponse>(
+        '/api/content-search',
+        {
+          method: 'POST',
+          body: {
+            search: searchTerm,
+            top: fetchTop,
+            locale: apiLocale,
+          },
+        }
+      );
+
+      let recipes = (response.value || [])
+        .map(parseRecipeItem)
+        .filter((r): r is AlkoRecipe => r !== null);
+
+      // Filter by contentType
+      if (type === 'drink') {
+        recipes = recipes.filter((r) => r.contentType === 'drinkRecipe');
+      } else if (type === 'food') {
+        recipes = recipes.filter((r) => r.contentType === 'foodRecipe');
+      } else if (type === 'article') {
+        recipes = recipes.filter((r) => r.contentType === 'article');
+      } else {
+        // Default 'all' prioritizes actual recipes (drink + food) over general articles when query is recipe-oriented
+        // Keep all content types so callers can see everything
+      }
+
+      // Filter by drinkType (e.g., "Cocktail", "Mocktail", "Glögi", "Spritz")
+      if (drinkType?.trim()) {
+        const dtLower = drinkType.trim().toLowerCase();
+        recipes = recipes.filter((r) =>
+          r.drinkTypes.some((t) => t.toLowerCase().includes(dtLower))
+        );
+      }
+
+      const total = recipes.length;
+      this.backoff.reset();
+
+      return {
+        recipes: recipes.slice(0, limit),
+        total,
+        locale: apiLocale,
+      };
+    } catch (error) {
+      logger.error('Failed to search Alko recipes', { error });
       await this.backoff.wait();
       throw error;
     }

@@ -11,6 +11,14 @@ export interface OpeningHours {
 }
 
 /**
+ * Dated store opening hours entry (from Alko /api/stores openHours / openHoursException)
+ */
+export interface DailyOpeningHours {
+  date: string;            // YYYY-MM-DD
+  hours: string;           // e.g., "9-20" or "Kiinni"
+}
+
+/**
  * Store entity stored in Firestore
  */
 export interface Store {
@@ -23,11 +31,15 @@ export interface Store {
     lat: number;
     lng: number;
   } | null;
-  storeLink: string;       // URL path - "/myymalat-palvelut/2736/"
+  storeLink: string;       // URL path - "/fi/myymalat-palvelut/2736"
   phone: string | null;    // Phone number
   email: string | null;    // Email address
-  openingHoursToday: string | null;    // e.g., "9-20" or "SULJETTU"
-  openingHoursTomorrow: string | null; // e.g., "9-18" or "SULJETTU"
+  openingHoursToday: string | null;    // e.g., "9-20" or "Kiinni"
+  openingHoursTomorrow: string | null; // e.g., "9-18" or "Kiinni"
+  outletType?: '1' | '2';              // "1" = Alko store, "2" = pickup point
+  weeklyHours?: DailyOpeningHours[];   // Next 7-8 days of opening hours
+  holidayExceptions?: DailyOpeningHours[]; // Special / holiday opening hours
+  accessibility?: string | null;       // e.g., "Esteetön"
   updatedAt: Timestamp;
 }
 

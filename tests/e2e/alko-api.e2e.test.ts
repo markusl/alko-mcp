@@ -14,6 +14,8 @@ vi.mock('../../src/services/firestore.js', () => ({
 
 import { AlkoScraper, parseSearchProductToProduct } from '../../src/services/scraper.js';
 import { VivinoScraper } from '../../src/services/vivino-scraper.js';
+import { findNearbyStores } from '../../src/tools/find-nearby-stores.js';
+import { searchRecipes } from '../../src/tools/search-recipes.js';
 import { validateProducts } from '../../src/utils/excel-parser.js';
 import { findFoodSymbol } from '../../src/types/food-symbols.js';
 
@@ -38,10 +40,79 @@ describe('Live E2E: Alko.fi JSON APIs', () => {
     expect(first.quantity).toBeGreaterThan(0);
     expect(['in_stock', 'low_stock']).toContain(first.status);
 
+    // Webshop availability should also be populated
+    expect(result.webshop).toBeDefined();
+    expect(result.webshop).not.toBeNull();
+    expect(typeof result.webshop!.buyable).toBe('boolean');
+
     // Second call should hit memory cache
     const cached = await scraper.getProductAvailability('004246', 'Hannibal');
     expect(cached.fromCache).toBe(true);
     expect(cached.stores.length).toBe(result.stores.length);
+  });
+
+  it('searches products in stock at a specific store via storeId filter', async () => {
+    // 2102 = Alko Helsinki keskusta Arkadia (flagship)
+    const result = await scraper.searchStoreProducts({
+      storeId: '2102',
+      query: 'Barolo',
+      limit: 10,
+    });
+
+    expect(result.total).toBeGreaterThan(0);
+    expect(result.products.length).toBeGreaterThan(0);
+    expect(result.products[0].id).toMatch(/^\d+$/);
+    expect(result.products[0].name).toBeTruthy();
+  });
+
+  it('fetches weekly hours, pickup points, and finds nearby Helsinki stores', async () => {
+    const allOutlets = await scraper.fetchStores({ includePickupPoints: true, persist: false });
+    const pickupPoints = allOutlets.filter((s) => s.outletType === '2');
+    const stores = allOutlets.filter((s) => s.outletType === '1');
+    expect(stores.length).toBeGreaterThan(300);
+    expect(pickupPoints.length).toBeGreaterThan(50);
+    expect(stores[0].weeklyHours?.length).toBeGreaterThanOrEqual(7);
+
+    // Helsinki Central Station coordinates
+    const nearby = await findNearbyStores({
+      latitude: 60.1699,
+      longitude: 24.9384,
+      radiusKm: 5,
+      includePickupPoints: false,
+      limit: 5,
+    });
+
+    expect(nearby.stores.length).toBeGreaterThan(0);
+    expect(nearby.stores[0].distanceKm).toBeLessThan(2);
+    // Verify ascending distance sort
+    for (let i = 1; i < nearby.stores.length; i++) {
+      expect(nearby.stores[i].distanceKm).toBeGreaterThanOrEqual(nearby.stores[i - 1].distanceKm);
+    }
+  });
+
+  it('searches official Alko cocktail and food recipes via /api/content-search', async () => {
+    const drinks = await searchRecipes({
+      query: 'negroni',
+      type: 'drink',
+      locale: 'fi',
+      limit: 5,
+    });
+
+    expect(drinks.recipes.length).toBeGreaterThan(0);
+    expect(drinks.recipes[0].contentType).toBe('drinkRecipe');
+    expect(drinks.recipes[0].title.toLowerCase()).toContain('negroni');
+    expect(drinks.recipes[0].url).toContain('alko.fi');
+    expect(drinks.recipes[0].ingredients.length).toBeGreaterThan(0);
+
+    const food = await searchRecipes({
+      query: 'lohi',
+      type: 'food',
+      locale: 'fi',
+      limit: 5,
+    });
+
+    expect(food.recipes.length).toBeGreaterThan(0);
+    expect(food.recipes[0].contentType).toBe('foodRecipe');
   });
 
   it('fetches enriched wine details via /api/product-api/products/004246', async () => {
