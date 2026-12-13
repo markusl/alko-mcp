@@ -50,12 +50,11 @@ export const getRecommendationsSchema = z.object({
       'Voimakkaat juustot (strong cheese/blue cheese/parmesan), ' +
       'Simpukat ja osterit (mussels/oysters/clams), ' +
       'Sienet (mushrooms/truffle), ' +
-      'Makea jälkiruoka (dessert/chocolate/cake), ' +
+      'Makea jälkiruoka (dessert/cake/pastry), ' +
+      'Suklaaherkut (chocolate/cocoa), ' +
       'Aperitiivi (aperitif), ' +
-      'Seurustelujuoma (social/party), ' +
-      'Nautiskelujuoma (digestif/nightcap), ' +
-      'Tapas ja antipasti (tapas/antipasti/mezze), ' +
-      'Pikkusuolaiset (snacks/finger food), ' +
+      'Seurustelujuoma (social/party/sipping/nightcap), ' +
+      'Pikkusuolaiset (snacks/tapas/antipasti/finger food), ' +
       'Keitot (soup/stew), ' +
       'Noutopöytä (buffet), ' +
       'Blinit (blini)'
@@ -200,14 +199,12 @@ export async function getRecommendations(input: GetRecommendationsInput): Promis
   // Fallback: Database search (for occasions or when food symbol search fails)
   let types: string[] = input.preferredTypes || [];
 
-  // Apply occasion logic
-  let priceMultiplier = 1;
+  // Apply occasion logic (do NOT mutate user's explicit priceRange bounds)
   if (input.occasion) {
     const occasionLower = input.occasion.toLowerCase();
     for (const [occasion, config] of Object.entries(OCCASIONS)) {
       if (occasionLower.includes(occasion)) {
         types = [...types, ...config.types];
-        priceMultiplier = config.priceMultiplier;
         break;
       }
     }
@@ -216,47 +213,57 @@ export async function getRecommendations(input: GetRecommendationsInput): Promis
   // Remove duplicates
   types = [...new Set(types)];
 
-  // Build filters
-  const filters: Record<string, unknown> = {};
-
-  if (types.length === 1) {
-    filters.type = types[0];
-  }
+  // Build shared filters
+  const baseFilters: Record<string, unknown> = {};
 
   if (input.country) {
-    filters.country = input.country;
+    baseFilters.country = input.country;
   }
 
-  // Adjust price range with occasion multiplier
-  const minPrice = input.priceRange?.min;
-  let maxPrice = input.priceRange?.max;
-  if (priceMultiplier !== 1 && maxPrice) {
-    maxPrice = maxPrice * priceMultiplier;
+  if (input.priceRange?.min !== undefined) {
+    baseFilters.minPrice = input.priceRange.min;
   }
-  if (minPrice !== undefined) {
-    filters.minPrice = minPrice;
-  }
-  if (maxPrice !== undefined) {
-    filters.maxPrice = maxPrice;
+  if (input.priceRange?.max !== undefined) {
+    baseFilters.maxPrice = input.priceRange.max;
   }
 
   if (input.preferOrganic) {
-    filters.specialGroup = 'Luomu';
-  } else if (input.preferVegan) {
-    filters.specialGroup = 'Vegaaneille soveltuva tuote';
+    baseFilters.isOrganic = true;
+  }
+  if (input.preferVegan) {
+    baseFilters.isVegan = true;
   }
 
-  // Fetch products
-  const result = await firestore.searchProducts(filters as never, {
-    limit: input.limit * 3, // Fetch more to allow for filtering
-    sortBy: 'price',
-    sortOrder: 'desc',
-  });
-
-  // Filter by types if multiple
-  let products = result.products;
+  // Fetch products: when multiple types are requested, query per type so expensive products
+  // from unrelated types don't crowd out the desired categories
+  let products: Product[] = [];
   if (types.length > 1) {
-    products = products.filter((p) => types.includes(p.type));
+    const perTypeLimit = Math.max(input.limit * 2, 10);
+    const seenIds = new Set<string>();
+    const results = await Promise.all(
+      types.map((type) =>
+        firestore.searchProducts(
+          { ...baseFilters, type } as never,
+          { limit: perTypeLimit, sortBy: 'price', sortOrder: 'desc' }
+        )
+      )
+    );
+    for (const res of results) {
+      for (const p of res.products) {
+        if (!seenIds.has(p.id)) {
+          seenIds.add(p.id);
+          products.push(p);
+        }
+      }
+    }
+  } else {
+    const filters = types.length === 1 ? { ...baseFilters, type: types[0] } : baseFilters;
+    const result = await firestore.searchProducts(filters as never, {
+      limit: input.limit * 3,
+      sortBy: 'price',
+      sortOrder: 'desc',
+    });
+    products = result.products;
   }
 
   // Score and rank products (simple scoring)

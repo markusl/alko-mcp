@@ -155,16 +155,33 @@ describe('Store Hours Tool - Bug Fixes', () => {
       expect(typeof result.stores[0].isOpenNow).toBe('boolean');
     });
 
-    it('should identify closed stores with SULJETTU status', async () => {
-      const closedStore: Store = {
+    it('should identify closed stores with SULJETTU and Kiinni statuses', async () => {
+      const closedSuljettu: Store = {
         ...mockStores[0],
         openingHoursToday: 'SULJETTU',
       };
-      mockFirestoreService.listStores.mockResolvedValue([closedStore]);
+      const closedKiinni: Store = {
+        ...mockStores[1],
+        openingHoursToday: 'Kiinni',
+      };
+      mockFirestoreService.listStores.mockResolvedValue([closedSuljettu, closedKiinni]);
 
       const result = await getStoreHours({ limit: 20 });
 
       expect(result.stores[0].isOpenNow).toBe(false);
+      expect(result.stores[1].isOpenNow).toBe(false);
+    });
+
+    it('should parse en-dash opening hours format from new Alko API (e.g. "9–21")', async () => {
+      const enDashStore: Store = {
+        ...mockStores[0],
+        openingHoursToday: '0–24',
+      };
+      mockFirestoreService.listStores.mockResolvedValue([enDashStore]);
+
+      const result = await getStoreHours({ limit: 20 });
+
+      expect(result.stores[0].isOpenNow).toBe(true);
     });
 
     it('should filter to only open stores when openNow is true', async () => {
@@ -256,6 +273,31 @@ describe('Store Hours Tool - Bug Fixes', () => {
       expect(result.refreshError).toContain('Failed to refresh store data');
       expect(result.refreshError).toContain('Network error');
       // Hours should be null since refresh failed and data is still stale
+      expect(result.stores[0].openingHoursToday).toBeNull();
+      expect(result.stores[0].isOpenNow).toBe(false);
+    });
+
+    it('should return refreshError when syncStores returns success: false', async () => {
+      const yesterday = new Date();
+      yesterday.setDate(yesterday.getDate() - 1);
+
+      const staleStore: Store = {
+        ...mockStores[0],
+        updatedAt: Timestamp.fromDate(yesterday),
+      };
+
+      mockFirestoreService.listStores.mockResolvedValue([staleStore]);
+      mockDataSyncService.syncStores.mockResolvedValue({
+        success: false,
+        storesProcessed: 0,
+        errors: ['API 503 Service Unavailable'],
+      });
+
+      const result = await getStoreHours({ limit: 20 });
+
+      expect(mockDataSyncService.syncStores).toHaveBeenCalled();
+      expect(result.refreshed).toBe(false);
+      expect(result.refreshError).toContain('API 503 Service Unavailable');
       expect(result.stores[0].openingHoursToday).toBeNull();
       expect(result.stores[0].isOpenNow).toBe(false);
     });

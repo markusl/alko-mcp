@@ -9,14 +9,14 @@
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "test": "vitest",
-    "test:run": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test:run": "vitest run tests/unit tests/integration",
+    "test:e2e": "vitest run tests/e2e",
+    "test:coverage": "vitest run tests/unit tests/integration --coverage",
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "sync-data": "tsx scripts/sync-data.ts",
     "sync-stores": "tsx scripts/sync-stores.ts",
     "export-seed": "tsx scripts/export-seed-data.ts",
-    "seed": "tsx scripts/seed-firestore.ts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [

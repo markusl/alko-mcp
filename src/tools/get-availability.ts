@@ -19,6 +19,18 @@ export const getAvailabilitySchema = z.object({
 
 export type GetAvailabilityInput = z.infer<typeof getAvailabilitySchema>;
 
+function filterByCity(stores: AvailabilityResult['stores'], city?: string): AvailabilityResult['stores'] {
+  if (!city) {
+    return stores;
+  }
+  const cityLower = city.toLowerCase().trim();
+  return stores.filter(
+    (s) =>
+      s.city?.toLowerCase() === cityLower ||
+      s.storeName.toLowerCase().includes(cityLower)
+  );
+}
+
 /**
  * Get store availability for a product
  */
@@ -38,43 +50,35 @@ export async function getAvailability(input: GetAvailabilityInput): Promise<Avai
     // Try to get cached data first
     const cached = await scraper.getCachedAvailability(input.productId);
     if (cached) {
-      // Filter by city if specified - create a copy to avoid mutating cache
-      let stores = cached.stores;
-      if (input.city) {
-        const cityLower = input.city.toLowerCase();
-        stores = stores.filter((s) =>
-          s.storeName.toLowerCase().includes(cityLower)
-        );
-      }
-      return { ...cached, stores };
+      return {
+        ...cached,
+        stores: filterByCity(cached.stores, input.city),
+      };
     }
   }
 
-  // Scrape fresh data
+  // Fetch fresh data
   try {
     const result = await scraper.getProductAvailability(
       input.productId,
       product?.name
     );
 
-    // Filter by city if specified - create a copy to avoid mutating result
-    let stores = result.stores;
-    if (input.city) {
-      const cityLower = input.city.toLowerCase();
-      stores = stores.filter((s) =>
-        s.storeName.toLowerCase().includes(cityLower)
-      );
-    }
-
-    return { ...result, stores };
+    return {
+      ...result,
+      stores: filterByCity(result.stores, input.city),
+    };
   } catch (error) {
     logger.error('Failed to get availability', { error });
 
-    // Return cached data if available, even if stale
+    // Return cached data if available (still honoring city filter)
     const cached = await scraper.getCachedAvailability(input.productId);
     if (cached) {
       logger.info('Returning stale cached availability');
-      return cached;
+      return {
+        ...cached,
+        stores: filterByCity(cached.stores, input.city),
+      };
     }
 
     return null;

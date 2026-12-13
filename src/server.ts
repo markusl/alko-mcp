@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer } from 'http';
+import { timingSafeEqual } from 'crypto';
 import { config, validateConfig } from './config.js';
 import { logger } from './utils/logger.js';
 
@@ -302,19 +303,27 @@ function validateApiToken(req: import('http').IncomingMessage): boolean {
     ? authHeader.slice(7)
     : authHeader;
 
-  return token === config.apiToken;
+  const expected = Buffer.from(config.apiToken);
+  const actual = Buffer.from(token);
+  if (expected.length !== actual.length) {
+    return false;
+  }
+
+  return timingSafeEqual(expected, actual);
 }
 
 /**
- * Start the server with HTTP transport
+ * Start the server with HTTP transport (stateless: fresh McpServer per request)
  */
-async function startHttpServer(server: McpServer): Promise<void> {
+async function startHttpServer(): Promise<void> {
   logger.info(`Starting MCP server with HTTP transport on port ${config.port}`);
   logger.info(`API token authentication: ${config.apiToken ? 'enabled' : 'disabled (local dev)'}`);
 
   const httpServer = createServer(async (req, res) => {
+    const pathname = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname;
+
     // Health check endpoint (no auth required)
-    if (req.url === '/health' && req.method === 'GET') {
+    if (pathname === '/health' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'healthy' }));
       return;
@@ -327,14 +336,28 @@ async function startHttpServer(server: McpServer): Promise<void> {
       return;
     }
 
-    // MCP endpoint
-    if (req.url === '/mcp' || req.url === '/') {
+    // MCP endpoint (create isolated server & transport per stateless request)
+    if (pathname === '/mcp' || pathname === '/') {
+      const requestServer = createMcpServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });
 
-      // Handle the request
-      await transport.handleRequest(req, res, await server.connect(transport));
+      res.on('close', () => {
+        transport.close().catch(() => {});
+        requestServer.close().catch(() => {});
+      });
+
+      try {
+        await requestServer.connect(transport);
+        await transport.handleRequest(req, res);
+      } catch (error) {
+        logger.error('Failed to handle MCP HTTP request', { error });
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Internal server error' }));
+        }
+      }
       return;
     }
 
@@ -356,15 +379,13 @@ async function main(): Promise<void> {
     // Validate configuration
     validateConfig();
 
-    // Create server
-    const server = createMcpServer();
-
     // Determine transport based on environment
     const useHttp = process.env.MCP_TRANSPORT === 'http' || process.env.PORT !== undefined;
 
     if (useHttp) {
-      await startHttpServer(server);
+      await startHttpServer();
     } else {
+      const server = createMcpServer();
       await startStdioServer(server);
     }
 

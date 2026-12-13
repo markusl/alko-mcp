@@ -1,29 +1,84 @@
 import { chromium, Browser, BrowserContext, Page } from 'playwright';
+import { createHash } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { logger } from '../utils/logger.js';
 import { RateLimiter, ExponentialBackoff } from '../utils/rate-limiter.js';
 import { getFirestoreService } from './firestore.js';
 import type { VivinoRating, VivinoRatingResult } from '../types/vivino.js';
 
+const ALLOWED_VIVINO_HOSTS = new Set(['www.vivino.com', 'vivino.com']);
+
+/**
+ * Validate that a URL is a safe HTTPS Vivino wine URL (prevents SSRF).
+ * Throws an Error if invalid.
+ */
+export function validateVivinoUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Invalid Vivino URL format');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Vivino URL must use HTTPS');
+  }
+
+  if (!ALLOWED_VIVINO_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error('URL must point to vivino.com');
+  }
+
+  if (!parsed.pathname.includes('/wines/') && !/\/w\/\d+/.test(parsed.pathname)) {
+    throw new Error('URL must be a Vivino wine page (/wines/... or /w/{id})');
+  }
+
+  return parsed.toString();
+}
+
+/**
+ * Convert any lookup string (wine name + winery, or URL) into a safe Firestore document ID.
+ * Firestore document IDs cannot contain '/'.
+ */
+export function toVivinoCacheKey(rawKey: string): string {
+  return createHash('sha256').update(rawKey.trim().toLowerCase()).digest('hex');
+}
+
+/**
+ * Parse a Vivino average rating string (e.g., "4.3" -> 4.3).
+ */
+export function parseVivinoRatingValue(ratingText: string | null): number | null {
+  if (!ratingText) return null;
+  const rating = parseFloat(ratingText);
+  return isNaN(rating) ? null : rating;
+}
+
+/**
+ * Parse a Vivino ratings count string (e.g., "1,234 ratings" -> 1234).
+ */
+export function parseVivinoRatingsCount(countText: string | null): number {
+  if (!countText) return 0;
+  const countMatch = countText.match(/[\d,]+/);
+  if (countMatch) {
+    return parseInt(countMatch[0].replace(/,/g, ''), 10);
+  }
+  return 0;
+}
+
 /**
  * Vivino website scraper for wine ratings
- * Uses Playwright to fetch rating data from wine pages
- * Caches results in Firestore (7 days) with in-memory L1 cache (1 hour)
+ * Uses Playwright with isolated per-request pages to avoid concurrent navigation races.
+ * Caches results in Firestore (persistent) with in-memory L1 cache (1 hour).
  */
 export class VivinoScraper {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
-  private page: Page | null = null;
   private rateLimiter: RateLimiter;
   private backoff: ExponentialBackoff;
-  // L1 in-memory cache for fast access (1 hour TTL)
   private memoryCache: LRUCache<string, VivinoRatingResult>;
 
   constructor() {
-    // Use 3 second rate limit for Vivino (be respectful)
     this.rateLimiter = new RateLimiter(3000);
     this.backoff = new ExponentialBackoff();
-    // L1 cache: in-memory for fast access
     this.memoryCache = new LRUCache<string, VivinoRatingResult>({
       max: 500,
       ttl: 60 * 60 * 1000, // 1 hour
@@ -31,10 +86,10 @@ export class VivinoScraper {
   }
 
   /**
-   * Initialize the browser
+   * Initialize the browser and context
    */
   async init(): Promise<void> {
-    if (this.browser) {
+    if (this.browser && this.context) {
       return;
     }
 
@@ -47,6 +102,13 @@ export class VivinoScraper {
         '--disable-features=IsolateOrigins,site-per-process',
         '--no-sandbox',
         '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-zygote',
+        '--single-process',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--js-flags=--max-old-space-size=512',
       ],
     });
 
@@ -57,10 +119,7 @@ export class VivinoScraper {
       locale: 'en-US',
     });
 
-    this.page = await this.context.newPage();
-
-    // Inject stealth script to avoid detection
-    await this.page.addInitScript(`
+    await this.context.addInitScript(`
       Object.defineProperty(navigator, 'webdriver', {
         get: () => undefined,
       });
@@ -71,17 +130,30 @@ export class VivinoScraper {
   }
 
   /**
+   * Open an isolated page for a single scrape request
+   */
+  private async withPage<T>(fn: (page: Page) => Promise<T>): Promise<T> {
+    if (!this.browser || !this.context) {
+      await this.init();
+    }
+    const page = await this.context!.newPage();
+    try {
+      return await fn(page);
+    } finally {
+      await page.close().catch(() => {});
+    }
+  }
+
+  /**
    * Check cache for a rating (memory first, then Firestore)
    */
   private async getCachedRating(cacheKey: string): Promise<VivinoRatingResult | null> {
-    // L1: Check in-memory cache first
     const memoryCached = this.memoryCache.get(cacheKey);
     if (memoryCached) {
       logger.debug(`Memory cache hit for: ${cacheKey}`);
       return { ...memoryCached, fromCache: true };
     }
 
-    // L2: Check Firestore cache
     try {
       const firestore = getFirestoreService();
       const storedRating = await firestore.getVivinoRating(cacheKey);
@@ -100,13 +172,11 @@ export class VivinoScraper {
           error: null,
           fromCache: true,
         };
-        // Populate L1 cache
         this.memoryCache.set(cacheKey, result);
         return result;
       }
     } catch (error) {
       logger.warn('Failed to check Firestore cache', { error });
-      // Continue without cache
     }
 
     return null;
@@ -116,10 +186,8 @@ export class VivinoScraper {
    * Store a rating in both caches
    */
   private async cacheRating(cacheKey: string, result: VivinoRatingResult): Promise<void> {
-    // Store in L1 memory cache
     this.memoryCache.set(cacheKey, result);
 
-    // Store in L2 Firestore cache (only for successful ratings)
     if (result.found && result.rating) {
       try {
         const firestore = getFirestoreService();
@@ -133,375 +201,284 @@ export class VivinoScraper {
         logger.debug(`Stored Vivino rating in Firestore cache: ${cacheKey}`);
       } catch (error) {
         logger.warn('Failed to store rating in Firestore cache', { error });
-        // Continue without persisting - in-memory cache still works
       }
     }
+  }
+
+  /**
+   * Extract rating data from a loaded Vivino wine page
+   */
+  private async extractRatingFromPage(page: Page): Promise<{
+    wineName: string | null;
+    winery: string | null;
+    averageRating: string | null;
+    ratingsCount: string | null;
+  }> {
+    return page.evaluate(`
+      (() => {
+        const nameEl = document.querySelector('h1, [class*="wineName"]');
+        const wineryEl = document.querySelector('[class*="winery"], [data-testid="winery"]');
+        const ratingEl = document.querySelector('[class*="vivinoRating_averageValue"], [class*="averageValue"]');
+        const countEl = document.querySelector('[class*="vivinoRating_caption"], [class*="ratingCount"]');
+
+        return {
+          wineName: nameEl?.textContent?.trim() || null,
+          winery: wineryEl?.textContent?.trim() || null,
+          averageRating: ratingEl?.textContent?.trim() || null,
+          ratingsCount: countEl?.textContent?.trim() || null,
+        };
+      })()
+    `);
   }
 
   /**
    * Search for a wine on Vivino by name and get its rating
    */
   async getWineRating(wineName: string, winery?: string): Promise<VivinoRatingResult> {
-    // Create cache key from wine name and winery
-    const cacheKey = `${wineName}|${winery || ''}`.toLowerCase();
+    const cacheKey = toVivinoCacheKey(`${wineName}|${winery || ''}`);
 
-    // Check cache first (memory + Firestore)
     const cached = await this.getCachedRating(cacheKey);
     if (cached) {
       return cached;
     }
 
-    // Ensure browser is initialized
-    if (!this.browser) {
-      await this.init();
-    }
-
-    // Apply rate limiting
     await this.rateLimiter.throttleWithJitter();
-
     logger.info(`Searching Vivino for: ${wineName}`);
 
     try {
-      // Build search query
-      const searchQuery = winery ? `${winery} ${wineName}` : wineName;
-      const searchUrl = `https://www.vivino.com/search/wines?q=${encodeURIComponent(searchQuery)}`;
+      return await this.withPage(async (page) => {
+        const searchQuery = winery ? `${winery} ${wineName}` : wineName;
+        const searchUrl = `https://www.vivino.com/search/wines?q=${encodeURIComponent(searchQuery)}`;
 
-      await this.page!.goto(searchUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
+        await page.goto(searchUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        });
 
-      // Wait for search results to load
-      await this.page!.waitForTimeout(3000);
+        await page.waitForTimeout(3000);
 
-      // Check if we got a captcha or bot detection
-      const pageContent = await this.page!.content();
-      if (pageContent.includes("confirm you are human") || pageContent.includes("captcha")) {
-        logger.warn('Vivino bot detection triggered');
-        const result: VivinoRatingResult = {
-          found: false,
-          rating: null,
-          error: 'Vivino requires human verification. Please try again later.',
-          fromCache: false,
-        };
-        return result;
-      }
+        const pageContent = (await page.content()).toLowerCase();
+        if (pageContent.includes('confirm you are human') || pageContent.includes('captcha')) {
+          logger.warn('Vivino bot detection triggered');
+          return {
+            found: false,
+            rating: null,
+            error: 'Vivino requires human verification. Please try again later.',
+            fromCache: false,
+          };
+        }
 
-      // Extract first wine result URL
-      // Vivino uses data-testid="vintagePageLink" for wine links in search results
-      // URL pattern is /en/.../w/123456 (not /wines/)
-      const wineUrl: string | null = await this.page!.evaluate(`
-        (() => {
-          // Primary: Look for wine card links with data-testid
-          const vintageLink = document.querySelector('a[data-testid="vintagePageLink"]');
-          if (vintageLink) {
-            return vintageLink.getAttribute('href');
-          }
-
-          // Fallback: Look for links containing /w/ pattern (wine pages)
-          const wineLinks = document.querySelectorAll('a[href*="/w/"]');
-          for (const link of wineLinks) {
-            const href = link.getAttribute('href');
-            // Match pattern like /en/wine-name/w/123456 or /wine-name/w/123456
-            if (href && /\\/w\\/\\d+/.test(href)) {
-              return href;
+        const wineUrl: string | null = await page.evaluate(`
+          (() => {
+            const vintageLink = document.querySelector('a[data-testid="vintagePageLink"]');
+            if (vintageLink) {
+              return vintageLink.getAttribute('href');
             }
-          }
 
-          // Last resort: Look for wineCard class elements
-          const wineCard = document.querySelector('[class*="wineCard__cardLink"]');
-          if (wineCard) {
-            return wineCard.getAttribute('href');
-          }
+            const wineLinks = document.querySelectorAll('a[href*="/w/"]');
+            for (const link of wineLinks) {
+              const href = link.getAttribute('href');
+              if (href && /\\/w\\/\\d+/.test(href)) {
+                return href;
+              }
+            }
 
-          return null;
-        })()
-      `);
+            const wineCard = document.querySelector('[class*="wineCard__cardLink"]');
+            if (wineCard) {
+              return wineCard.getAttribute('href');
+            }
 
-      if (!wineUrl) {
-        logger.info(`No wine found on Vivino for: ${wineName}`);
+            return null;
+          })()
+        `);
+
+        if (!wineUrl) {
+          logger.info(`No wine found on Vivino for: ${wineName}`);
+          const result: VivinoRatingResult = {
+            found: false,
+            rating: null,
+            error: null,
+            fromCache: false,
+          };
+          this.memoryCache.set(cacheKey, result);
+          return result;
+        }
+
+        const fullWineUrl = wineUrl.startsWith('http') ? wineUrl : `https://www.vivino.com${wineUrl}`;
+
+        await this.rateLimiter.throttleWithJitter();
+        await page.goto(fullWineUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        });
+
+        await page.waitForTimeout(2000);
+
+        const ratingData = await this.extractRatingFromPage(page);
+        const hasNotEnoughRatings = ratingData.ratingsCount?.toLowerCase().includes('not enough');
+
+        if (!ratingData.averageRating) {
+          const errorMessage = hasNotEnoughRatings
+            ? 'Wine found on Vivino but does not have enough ratings yet'
+            : 'Wine page found but rating data could not be extracted';
+
+          logger.info(`No rating data found for: ${wineName}`, { hasNotEnoughRatings });
+          const result: VivinoRatingResult = {
+            found: false,
+            rating: null,
+            error: errorMessage,
+            fromCache: false,
+          };
+          this.memoryCache.set(cacheKey, result);
+          return result;
+        }
+
+        const averageRating = parseVivinoRatingValue(ratingData.averageRating);
+        if (averageRating === null) {
+          logger.warn(`Could not parse rating: ${ratingData.averageRating}`);
+          return {
+            found: false,
+            rating: null,
+            error: `Could not parse rating value: ${ratingData.averageRating}`,
+            fromCache: false,
+          };
+        }
+
+        const ratingsCount = parseVivinoRatingsCount(ratingData.ratingsCount);
+
+        const rating: VivinoRating = {
+          wineName: ratingData.wineName || wineName,
+          winery: ratingData.winery,
+          averageRating,
+          ratingsCount,
+          vivinoUrl: fullWineUrl,
+          fetchedAt: new Date(),
+        };
+
         const result: VivinoRatingResult = {
-          found: false,
-          rating: null,
+          found: true,
+          rating,
           error: null,
           fromCache: false,
         };
-        // Cache "not found" in memory only (don't persist to Firestore)
-        this.memoryCache.set(cacheKey, result);
+
+        await this.cacheRating(cacheKey, result);
+        this.backoff.reset();
+        logger.info(`Found Vivino rating for ${wineName}: ${averageRating} (${ratingsCount} ratings)`);
+
         return result;
-      }
-
-      // Navigate to wine page
-      const fullWineUrl = wineUrl.startsWith('http') ? wineUrl : `https://www.vivino.com${wineUrl}`;
-
-      await this.rateLimiter.throttleWithJitter();
-      await this.page!.goto(fullWineUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
       });
-
-      await this.page!.waitForTimeout(2000);
-
-      // Extract rating data from wine page
-      const ratingData: {
-        wineName: string | null;
-        winery: string | null;
-        averageRating: string | null;
-        ratingsCount: string | null;
-      } = await this.page!.evaluate(`
-        (() => {
-          const result = {
-            wineName: null,
-            winery: null,
-            averageRating: null,
-            ratingsCount: null,
-          };
-
-          // Get wine name from h1 or class containing "wineName"
-          const nameEl = document.querySelector('h1, [class*="wineName"]');
-          result.wineName = nameEl?.textContent?.trim() || null;
-
-          // Get winery name
-          const wineryEl = document.querySelector('[class*="winery"], [data-testid="winery"]');
-          result.winery = wineryEl?.textContent?.trim() || null;
-
-          // Get average rating - look for vivinoRating_averageValue class pattern
-          const ratingEl = document.querySelector('[class*="vivinoRating_averageValue"], [class*="averageValue"]');
-          if (ratingEl) {
-            result.averageRating = ratingEl.textContent?.trim() || null;
-          }
-
-          // Get ratings count - look for vivinoRating_caption class pattern
-          const countEl = document.querySelector('[class*="vivinoRating_caption"], [class*="ratingCount"]');
-          if (countEl) {
-            result.ratingsCount = countEl.textContent?.trim() || null;
-          }
-
-          return result;
-        })()
-      `);
-
-      // Parse the rating data
-      // Check if wine has "Not enough ratings" message
-      const hasNotEnoughRatings = ratingData.ratingsCount?.toLowerCase().includes('not enough');
-
-      if (!ratingData.averageRating) {
-        const errorMessage = hasNotEnoughRatings
-          ? 'Wine found on Vivino but does not have enough ratings yet'
-          : 'Wine page found but rating data could not be extracted';
-
-        logger.info(`No rating data found for: ${wineName}`, { hasNotEnoughRatings });
-        const result: VivinoRatingResult = {
-          found: false,
-          rating: null,
-          error: errorMessage,
-          fromCache: false,
-        };
-        // Cache "not enough ratings" in memory only
-        this.memoryCache.set(cacheKey, result);
-        return result;
-      }
-
-      // Parse average rating (e.g., "4.3" -> 4.3)
-      const averageRating = parseFloat(ratingData.averageRating);
-      if (isNaN(averageRating)) {
-        logger.warn(`Could not parse rating: ${ratingData.averageRating}`);
-        const result: VivinoRatingResult = {
-          found: false,
-          rating: null,
-          error: `Could not parse rating value: ${ratingData.averageRating}`,
-          fromCache: false,
-        };
-        return result;
-      }
-
-      // Parse ratings count (e.g., "6803 ratings" -> 6803)
-      let ratingsCount = 0;
-      if (ratingData.ratingsCount) {
-        const countMatch = ratingData.ratingsCount.match(/[\d,]+/);
-        if (countMatch) {
-          ratingsCount = parseInt(countMatch[0].replace(/,/g, ''), 10);
-        }
-      }
-
-      const rating: VivinoRating = {
-        wineName: ratingData.wineName || wineName,
-        winery: ratingData.winery,
-        averageRating,
-        ratingsCount,
-        vivinoUrl: fullWineUrl,
-        fetchedAt: new Date(),
-      };
-
-      const result: VivinoRatingResult = {
-        found: true,
-        rating,
-        error: null,
-        fromCache: false,
-      };
-
-      // Cache the result (memory + Firestore)
-      await this.cacheRating(cacheKey, result);
-
-      this.backoff.reset();
-      logger.info(`Found Vivino rating for ${wineName}: ${averageRating} (${ratingsCount} ratings)`);
-
-      return result;
     } catch (error) {
       logger.error(`Failed to get Vivino rating for ${wineName}`, { error });
-
-      // Apply exponential backoff
       await this.backoff.wait();
 
-      const result: VivinoRatingResult = {
+      return {
         found: false,
         rating: null,
         error: error instanceof Error ? error.message : 'Unknown error occurred',
         fromCache: false,
       };
-
-      return result;
     }
   }
 
   /**
-   * Get rating by direct Vivino URL
+   * Get rating by direct Vivino URL (validated to prevent SSRF)
    */
   async getRatingByUrl(vivinoUrl: string): Promise<VivinoRatingResult> {
-    // Use URL as cache key
-    const cacheKey = vivinoUrl.toLowerCase();
+    let validatedUrl: string;
+    try {
+      validatedUrl = validateVivinoUrl(vivinoUrl);
+    } catch (error) {
+      return {
+        found: false,
+        rating: null,
+        error: error instanceof Error ? error.message : 'Invalid Vivino URL',
+        fromCache: false,
+      };
+    }
 
-    // Check cache first (memory + Firestore)
+    const cacheKey = toVivinoCacheKey(validatedUrl);
+
     const cached = await this.getCachedRating(cacheKey);
     if (cached) {
       return cached;
     }
 
-    // Ensure browser is initialized
-    if (!this.browser) {
-      await this.init();
-    }
-
-    // Apply rate limiting
     await this.rateLimiter.throttleWithJitter();
-
-    logger.info(`Fetching Vivino rating from: ${vivinoUrl}`);
+    logger.info(`Fetching Vivino rating from: ${validatedUrl}`);
 
     try {
-      await this.page!.goto(vivinoUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
+      return await this.withPage(async (page) => {
+        await page.goto(validatedUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        });
 
-      await this.page!.waitForTimeout(2000);
+        await page.waitForTimeout(2000);
 
-      // Check for bot detection
-      const pageContent = await this.page!.content();
-      if (pageContent.includes("confirm you are human") || pageContent.includes("captcha")) {
-        logger.warn('Vivino bot detection triggered');
-        return {
-          found: false,
-          rating: null,
-          error: 'Vivino requires human verification. Please try again later.',
-          fromCache: false,
-        };
-      }
-
-      // Extract rating data
-      const ratingData: {
-        wineName: string | null;
-        winery: string | null;
-        averageRating: string | null;
-        ratingsCount: string | null;
-      } = await this.page!.evaluate(`
-        (() => {
-          const result = {
-            wineName: null,
-            winery: null,
-            averageRating: null,
-            ratingsCount: null,
+        const pageContent = (await page.content()).toLowerCase();
+        if (pageContent.includes('confirm you are human') || pageContent.includes('captcha')) {
+          logger.warn('Vivino bot detection triggered');
+          return {
+            found: false,
+            rating: null,
+            error: 'Vivino requires human verification. Please try again later.',
+            fromCache: false,
           };
+        }
 
-          const nameEl = document.querySelector('h1, [class*="wineName"]');
-          result.wineName = nameEl?.textContent?.trim() || null;
+        const ratingData = await this.extractRatingFromPage(page);
+        const hasNotEnoughRatings = ratingData.ratingsCount?.toLowerCase().includes('not enough');
 
-          const wineryEl = document.querySelector('[class*="winery"], [data-testid="winery"]');
-          result.winery = wineryEl?.textContent?.trim() || null;
+        if (!ratingData.averageRating) {
+          const errorMessage = hasNotEnoughRatings
+            ? 'Wine found on Vivino but does not have enough ratings yet'
+            : 'Wine page found but rating data could not be extracted';
 
-          const ratingEl = document.querySelector('[class*="vivinoRating_averageValue"], [class*="averageValue"]');
-          if (ratingEl) {
-            result.averageRating = ratingEl.textContent?.trim() || null;
-          }
+          return {
+            found: false,
+            rating: null,
+            error: errorMessage,
+            fromCache: false,
+          };
+        }
 
-          const countEl = document.querySelector('[class*="vivinoRating_caption"], [class*="ratingCount"]');
-          if (countEl) {
-            result.ratingsCount = countEl.textContent?.trim() || null;
-          }
+        const averageRating = parseVivinoRatingValue(ratingData.averageRating);
+        if (averageRating === null) {
+          return {
+            found: false,
+            rating: null,
+            error: `Could not parse rating value: ${ratingData.averageRating}`,
+            fromCache: false,
+          };
+        }
 
-          return result;
-        })()
-      `);
+        const ratingsCount = parseVivinoRatingsCount(ratingData.ratingsCount);
 
-      // Check if wine has "Not enough ratings" message
-      const hasNotEnoughRatings = ratingData.ratingsCount?.toLowerCase().includes('not enough');
-
-      if (!ratingData.averageRating) {
-        const errorMessage = hasNotEnoughRatings
-          ? 'Wine found on Vivino but does not have enough ratings yet'
-          : 'Wine page found but rating data could not be extracted';
+        const rating: VivinoRating = {
+          wineName: ratingData.wineName || 'Unknown',
+          winery: ratingData.winery,
+          averageRating,
+          ratingsCount,
+          vivinoUrl: validatedUrl,
+          fetchedAt: new Date(),
+        };
 
         const result: VivinoRatingResult = {
-          found: false,
-          rating: null,
-          error: errorMessage,
+          found: true,
+          rating,
+          error: null,
           fromCache: false,
         };
+
+        await this.cacheRating(cacheKey, result);
+        this.backoff.reset();
+        logger.info(`Got Vivino rating: ${averageRating} (${ratingsCount} ratings)`);
+
         return result;
-      }
-
-      const averageRating = parseFloat(ratingData.averageRating);
-      if (isNaN(averageRating)) {
-        return {
-          found: false,
-          rating: null,
-          error: `Could not parse rating value: ${ratingData.averageRating}`,
-          fromCache: false,
-        };
-      }
-
-      let ratingsCount = 0;
-      if (ratingData.ratingsCount) {
-        const countMatch = ratingData.ratingsCount.match(/[\d,]+/);
-        if (countMatch) {
-          ratingsCount = parseInt(countMatch[0].replace(/,/g, ''), 10);
-        }
-      }
-
-      const rating: VivinoRating = {
-        wineName: ratingData.wineName || 'Unknown',
-        winery: ratingData.winery,
-        averageRating,
-        ratingsCount,
-        vivinoUrl,
-        fetchedAt: new Date(),
-      };
-
-      const result: VivinoRatingResult = {
-        found: true,
-        rating,
-        error: null,
-        fromCache: false,
-      };
-
-      // Cache the result (memory + Firestore)
-      await this.cacheRating(cacheKey, result);
-      this.backoff.reset();
-
-      logger.info(`Got Vivino rating: ${averageRating} (${ratingsCount} ratings)`);
-
-      return result;
+      });
     } catch (error) {
-      logger.error(`Failed to get Vivino rating from URL`, { error });
+      logger.error('Failed to get Vivino rating from URL', { error });
       await this.backoff.wait();
 
       return {
@@ -521,7 +498,6 @@ export class VivinoScraper {
       await this.browser.close();
       this.browser = null;
       this.context = null;
-      this.page = null;
       logger.info('Vivino browser closed');
     }
   }

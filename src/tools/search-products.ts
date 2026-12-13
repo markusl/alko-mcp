@@ -51,7 +51,7 @@ export async function searchProducts(input: SearchProductsInput) {
   const cache = getCacheService();
   const firestore = getFirestoreService();
 
-  // Build filters
+  // Build filters (keep isOrganic and isVegan independent so both can be combined)
   const filters: ProductSearchFilters = {
     query: input.query,
     type: input.type,
@@ -65,17 +65,11 @@ export async function searchProducts(input: SearchProductsInput) {
     specialGroup: input.specialGroup,
     beerType: input.beerType,
     isNew: input.isNew,
+    isOrganic: input.isOrganic,
+    isVegan: input.isVegan,
     minSmokiness: input.minSmokiness as 0 | 1 | 2 | 3 | 4 | undefined,
     maxSmokiness: input.maxSmokiness as 0 | 1 | 2 | 3 | 4 | undefined,
   };
-
-  // Handle special filters
-  if (input.isOrganic) {
-    filters.specialGroup = 'Luomu';
-  }
-  if (input.isVegan) {
-    filters.specialGroup = 'Vegaaneille soveltuva tuote';
-  }
 
   // Build options
   const options: ProductSearchOptions = {
@@ -91,11 +85,8 @@ export async function searchProducts(input: SearchProductsInput) {
   if (cached) {
     logger.debug('Cache hit for search');
     return {
-      products: cached,
-      total: cached.length,
-      limit: input.limit,
-      offset: input.offset,
-      hasMore: false,
+      ...cached,
+      products: [...cached.products],
       fromCache: true,
     };
   }
@@ -103,8 +94,8 @@ export async function searchProducts(input: SearchProductsInput) {
   // Query Firestore
   const result = await firestore.searchProducts(filters, options);
 
-  // Cache the results
-  cache.setSearchResults(cacheKey, result.products);
+  // Cache the full result (including total and hasMore)
+  cache.setSearchResults(cacheKey, result);
 
   logger.info('Search completed', { found: result.products.length, total: result.total, hasMore: result.hasMore });
 

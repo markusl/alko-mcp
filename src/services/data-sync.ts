@@ -24,13 +24,12 @@ export class DataSyncService {
   private firestore = getFirestoreService();
 
   /**
-   * Download the Alko price list Excel file
-   * Uses two-step session approach to bypass Incapsula protection
+   * Download an Excel price list file (used only when ALKO_PRICE_LIST_URL points to an .xlsx file)
    */
-  async downloadPriceList(): Promise<ArrayBuffer> {
-    logger.info('Starting Alko price list download');
+  async downloadPriceList(url: string = config.alkoPriceListUrl): Promise<ArrayBuffer> {
+    logger.info('Starting Alko Excel price list download', { url });
 
-    // Step 1: Visit homepage to establish session
+    // Step 1: Visit homepage to establish session cookies if needed
     const homeResponse = await fetch('https://www.alko.fi/', {
       headers: {
         'User-Agent':
@@ -38,25 +37,28 @@ export class DataSyncService {
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'fi-FI,fi;q=0.9,en;q=0.8',
       },
+      signal: AbortSignal.timeout(30000),
     });
 
-    // Extract cookies from response
-    const cookies = homeResponse.headers.get('set-cookie') || '';
-    logger.info('Established session with Alko.fi');
+    const cookieHeader = (homeResponse.headers.getSetCookie?.() || [])
+      .map((c) => c.split(';')[0])
+      .filter(Boolean)
+      .join('; ');
 
-    // Step 2: Download the Excel file with session cookies
-    await new Promise((resolve) => setTimeout(resolve, 1000)); // Small delay
+    // Step 2: Download the Excel file
+    await new Promise((resolve) => setTimeout(resolve, 1000));
 
-    const excelResponse = await fetch(config.alkoPriceListUrl, {
+    const excelResponse = await fetch(url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         Accept:
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,*/*',
         'Accept-Language': 'fi-FI,fi;q=0.9,en;q=0.8',
-        Referer: 'https://www.alko.fi/valikoimat-ja-hinnasto/hinnasto',
-        Cookie: cookies,
+        Referer: 'https://www.alko.fi/fi/tuotteet',
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       },
+      signal: AbortSignal.timeout(60000),
     });
 
     if (!excelResponse.ok) {
@@ -65,7 +67,7 @@ export class DataSyncService {
 
     const contentType = excelResponse.headers.get('content-type') || '';
     if (contentType.includes('text/html')) {
-      throw new Error('Received HTML instead of Excel file - likely blocked by bot protection');
+      throw new Error('Received HTML instead of Excel file - URL may have moved or been retired');
     }
 
     const buffer = await excelResponse.arrayBuffer();
@@ -75,7 +77,7 @@ export class DataSyncService {
   }
 
   /**
-   * Sync products from the Alko price list
+   * Sync products from Alko's JSON product search API (or custom Excel URL if configured)
    */
   async syncProducts(): Promise<{
     success: boolean;
@@ -84,17 +86,24 @@ export class DataSyncService {
     productsUpdated: number;
     errors: string[];
   }> {
-    const syncLogId = await this.firestore.createSyncLog('product_sync', config.alkoPriceListUrl);
+    const useExcel = /\.xlsx?($|\?)/i.test(config.alkoPriceListUrl);
+    const sourceUrl = config.alkoPriceListUrl;
+    const syncLogId = await this.firestore.createSyncLog('product_sync', sourceUrl);
     const errors: string[] = [];
 
     try {
-      // Download the Excel file
-      const buffer = await this.downloadPriceList();
+      let products: Product[];
 
-      // Parse the Excel file
-      logger.info('Parsing Excel file');
-      const products = parseAlkoExcel(buffer);
-      logger.info(`Parsed ${products.length} products`);
+      if (useExcel) {
+        const buffer = await this.downloadPriceList(sourceUrl);
+        logger.info('Parsing Excel file');
+        products = parseAlkoExcel(buffer);
+      } else {
+        const scraper = getAlkoScraper();
+        products = await scraper.fetchAllProducts();
+      }
+
+      logger.info(`Fetched ${products.length} products`);
 
       // Validate products
       const { valid, invalid } = validateProducts(products);
@@ -104,7 +113,7 @@ export class DataSyncService {
         errors.push(`Product ${product.id}: ${productErrors.join(', ')}`);
       }
 
-      // Upsert to Firestore
+      // Upsert to Firestore (preserving existing enriched fields)
       logger.info('Upserting products to Firestore');
       const { added, updated } = await this.firestore.upsertProducts(valid);
 
@@ -136,24 +145,23 @@ export class DataSyncService {
   }
 
   /**
-   * Sync stores by scraping Alko.fi
-   * Uses Playwright to bypass Incapsula protection
+   * Sync stores from Alko's /api/stores JSON endpoint
    */
   async syncStores(): Promise<{
     success: boolean;
     storesProcessed: number;
     errors: string[];
   }> {
-    const syncLogId = await this.firestore.createSyncLog('store_sync', 'https://www.alko.fi/myymalat-palvelut');
+    const syncLogId = await this.firestore.createSyncLog('store_sync', 'https://www.alko.fi/api/stores');
     const errors: string[] = [];
 
     try {
-      logger.info('Starting store sync via web scraping');
+      logger.info('Starting store sync via /api/stores');
 
       const scraper = getAlkoScraper();
       const stores = await scraper.scrapeStores();
 
-      logger.info(`Scraped ${stores.length} stores`);
+      logger.info(`Fetched ${stores.length} stores`);
 
       const result = {
         success: true,
@@ -319,14 +327,12 @@ export async function ensureData(): Promise<void> {
         logger.info('Loaded seed products', { count: products.length });
       }
 
-      // Load stores
+      // Load stores in batches
       if (seedData.stores.length > 0) {
         logger.info('Loading seed stores...', { count: seedData.stores.length });
-        for (const seedStore of seedData.stores) {
-          const store = seedStoreToStore(seedStore);
-          await firestore.upsertStore(store);
-        }
-        logger.info('Loaded seed stores', { count: seedData.stores.length });
+        const stores = seedData.stores.map(seedStoreToStore);
+        await firestore.upsertStores(stores);
+        logger.info('Loaded seed stores', { count: stores.length });
       }
 
       logger.info('Seed data loaded successfully', {
@@ -338,8 +344,7 @@ export async function ensureData(): Promise<void> {
       seedDataChecked = true;
     } catch (error) {
       logger.error('Failed to ensure data', { error });
-      // Mark as checked to avoid repeated failures
-      seedDataChecked = true;
+      // Do NOT set seedDataChecked = true so transient failures can recover on retry
       throw error;
     } finally {
       seedDataLoading = null;

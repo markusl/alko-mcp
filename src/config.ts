@@ -16,7 +16,7 @@ export const config: AppConfig = {
   gcpProject: process.env.GOOGLE_CLOUD_PROJECT || defaultProject,
   firestoreDatabase: process.env.FIRESTORE_DATABASE_ID || '(default)',
   alkoPriceListUrl: process.env.ALKO_PRICE_LIST_URL ||
-    'https://www.alko.fi/INTERSHOP/static/WFS/Alko-OnlineShop-Site/-/Alko-OnlineShop/fi_FI/Alkon%20Hinnasto%20Tekstitiedostona/alkon-hinnasto-tekstitiedostona.xlsx',
+    'https://www.alko.fi/api/search/product?lang=fi',
   scrapeRateLimitMs: parseInt(process.env.SCRAPE_RATE_LIMIT_MS || '2000', 10),
   scrapeCacheTtlMs: parseInt(process.env.SCRAPE_CACHE_TTL_MS || '3600000', 10),
   syncCronSchedule: process.env.SYNC_CRON_SCHEDULE || '0 2 * * *',

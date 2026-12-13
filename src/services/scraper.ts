@@ -1,13 +1,22 @@
-import { chromium, Browser, BrowserContext, Page } from 'playwright';
 import { LRUCache } from 'lru-cache';
 import { Timestamp } from '@google-cloud/firestore';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { RateLimiter, ExponentialBackoff } from '../utils/rate-limiter.js';
-import type { Store, StoreAvailability, AvailabilityResult } from '../types/index.js';
+import { getFoodSymbolName } from '../types/food-symbols.js';
+import type { Product, Store, StoreAvailability, AvailabilityResult } from '../types/index.js';
+import { getFirestoreService } from './firestore.js';
+
+const ALKO_BASE_URL = 'https://www.alko.fi';
+const ALKO_API_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  Accept: 'application/json',
+  'Accept-Language': 'fi-FI,fi;q=0.9,en;q=0.8',
+};
 
 /**
- * Enriched product data scraped from product page
+ * Enriched product data fetched from Alko's product API
  */
 export interface EnrichedProductData {
   tasteProfile: string | null;
@@ -19,7 +28,6 @@ export interface EnrichedProductData {
   smokiness: number | null;
   smokinessLabel: string | null;
 }
-import { getFirestoreService } from './firestore.js';
 
 /**
  * Response item from Alko's availability API:
@@ -29,7 +37,7 @@ export interface AvailabilityApiResponse {
   id: string;           // Store ID (e.g., "2224")
   count: number;        // Exact stock quantity
   storeName: string;    // Store name (e.g., "Mynämäki")
-  outletType: string;   // "1" = store
+  outletType: string;   // "1" = store, "2" = pickup point
   address: string;      // Street address
   latitude: number;
   longitude: number;
@@ -37,6 +45,145 @@ export interface AvailabilityApiResponse {
   city: string;
   postalCode: string;
   open: boolean;        // Whether store is currently open
+}
+
+/**
+ * Response from Alko's product detail API:
+ * GET /api/product-api/products/{productId}
+ */
+export interface ProductApiResponse {
+  status?: number;
+  data?: {
+    productId?: string;
+    name?: string;
+    adjectives?: string[];
+    marketingUsage?: string | null;
+    marketingUsp?: string | null;
+    additionalInfo?: string | null;
+    ingredients?: string | null;
+    ingredientsList?: string | null;
+    classifications?: Array<{
+      type?: string;
+      symbolId?: string;
+      searchParams?: { foodSymbolId?: string };
+    }>;
+    certificates?: {
+      cultivation?: boolean;
+      production?: boolean;
+      ethical?: boolean;
+      organic?: boolean;
+    };
+    communicationCertificates?: Array<{
+      type?: string;
+      id?: string;
+      names?: Array<{ name?: string; id?: string }>;
+    }>;
+    packageCertificates?: Array<{ name?: string } | string>;
+    characteristics?: Array<{
+      type?: string;
+      symbolId?: string;
+    }>;
+    scales?: Array<{
+      title?: string;
+      value?: number;
+      label?: string;
+      numOfItems?: number;
+    }>;
+  };
+}
+
+/**
+ * Response item from Alko's stores API:
+ * GET /api/stores?limit=500&skip=0
+ */
+export interface StoreApiItem {
+  id: string;
+  name: string;
+  address: string;
+  postalCode: string;
+  postOffice?: string;
+  city: string;
+  openDays?: string[];
+  openHours?: Array<{ hours: string; date: string }>;
+  outletType: string; // "1" = Alko store, "2" = pickup point
+  latitude?: number;
+  longitude?: number;
+  open?: boolean;
+}
+
+export interface StoresApiResponse {
+  data: StoreApiItem[];
+  totalAmount: number;
+}
+
+/**
+ * Response item from Alko's product search API:
+ * POST /api/search/product?lang=fi
+ */
+export interface SearchProductApiItem {
+  id: string;
+  name: string;
+  producer?: string | null;
+  price?: number | null;
+  volume?: number | null;
+  abv?: number | null;
+  taste?: string | null;
+  additionalInfo?: string | null;
+  countryName?: string | null;
+  productGroupName?: string[];
+  tasteStyleName?: string[];
+  tasteStyleRtdName?: string[];
+  beerStyleName?: string[];
+  certificateClass?: string[];
+  grapes?: string[];
+  packageSizes?: string[];
+  packageTypes?: string[];
+  closures?: string[];
+  selectionTypes?: string[];
+  foodSymbolId?: string[];
+  onlineAvailabilityDatetimeTs?: number | null;
+}
+
+export interface SearchProductApiResponse {
+  '@odata.count'?: number;
+  value?: SearchProductApiItem[];
+}
+
+/**
+ * Extract the human-readable 3rd segment from Alko pipe-delimited facet strings
+ * e.g. "packageSizeId|packageSize_0x75|0,75 l" -> "0,75 l"
+ */
+function extractPipeLabel(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const parts = raw.split('|');
+  const label = (parts.length >= 3 ? parts[2] : parts[parts.length - 1]).trim();
+  return label || null;
+}
+
+/**
+ * Format a Date as YYYY-MM-DD in Europe/Helsinki timezone
+ */
+export function formatHelsinkiDate(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Helsinki',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value || '1970';
+  const month = parts.find((p) => p.type === 'month')?.value || '01';
+  const day = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Normalize opening hours string from Alko API (en-dash -> ASCII hyphen, trim)
+ */
+export function normalizeOpeningHours(hours: string | null | undefined): string | null {
+  if (!hours) return null;
+  const trimmed = hours.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/[\u2013\u2014]/g, '-');
 }
 
 /**
@@ -60,6 +207,7 @@ export function parseAvailabilityApiResponse(
         productId,
         storeId: item.id,
         storeName: item.storeName,
+        city: item.city || undefined,
         storeLink: `/fi/myymalat-palvelut/${item.id}`,
         quantity,
         status: (quantity > 5 ? 'in_stock' : quantity > 0 ? 'low_stock' : 'out_of_stock') as StoreAvailability['status'],
@@ -70,14 +218,261 @@ export function parseAvailabilityApiResponse(
 }
 
 /**
- * Alko website scraper for store availability
- * Uses Playwright to bypass Incapsula bot protection
+ * Parse Alko's product detail API response into EnrichedProductData.
+ * Exported for testing.
+ */
+export function parseProductApiResponse(apiResponse: ProductApiResponse | null): EnrichedProductData | null {
+  const data = apiResponse?.data;
+  if (!data) {
+    return null;
+  }
+
+  const tasteProfile =
+    Array.isArray(data.adjectives) && data.adjectives.length > 0
+      ? data.adjectives.join(', ')
+      : null;
+
+  const usageTips = data.marketingUsage?.trim() || null;
+
+  // Map food pairing classifications to Finnish display names
+  const foodPairings: string[] = [];
+  const seenPairings = new Set<string>();
+  for (const cls of data.classifications || []) {
+    const symbolId = cls.symbolId || cls.searchParams?.foodSymbolId;
+    if (symbolId) {
+      const label = getFoodSymbolName(symbolId);
+      if (label && !seenPairings.has(label)) {
+        seenPairings.add(label);
+        foodPairings.push(label);
+      }
+    }
+  }
+
+  // Collect certificates and dietary characteristics
+  const certificates: string[] = [];
+  const seenCerts = new Set<string>();
+  const addCert = (label: string | null | undefined) => {
+    const trimmed = label?.trim();
+    if (trimmed && !seenCerts.has(trimmed)) {
+      seenCerts.add(trimmed);
+      certificates.push(trimmed);
+    }
+  };
+
+  for (const comm of data.communicationCertificates || []) {
+    for (const entry of comm.names || []) {
+      addCert(entry.name);
+    }
+  }
+
+  for (const char of data.characteristics || []) {
+    if (char.type === 'vegan' || char.symbolId === 'certificate_005') {
+      addCert('Vegaaneille soveltuva tuote');
+    } else if (char.type === 'gluten-free' || char.symbolId === 'certificate_006') {
+      addCert('Gluteeniton');
+    } else if (char.type === 'biodynamic' || char.symbolId === 'certificate_002') {
+      addCert('Biodynaaminen');
+    } else if (char.type === 'natural' || char.symbolId === 'certificate_008') {
+      addCert('Alkuviini');
+    }
+  }
+
+  if (data.certificates?.organic) addCert('Luomu');
+  if (data.certificates?.cultivation) addCert('Viljely');
+  if (data.certificates?.production) addCert('Tuotanto');
+  if (data.certificates?.ethical) addCert('Työolot');
+
+  for (const pkgCert of data.packageCertificates || []) {
+    if (typeof pkgCert === 'string') {
+      addCert(pkgCert);
+    } else {
+      addCert(pkgCert?.name);
+    }
+  }
+
+  const ingredients =
+    data.ingredientsList?.trim() || data.ingredients?.trim() || null;
+
+  // Whiskey smokiness scale (Savuisuus, value 0-4)
+  let smokiness: number | null = null;
+  let smokinessLabel: string | null = null;
+  const smokinessScale = (data.scales || []).find(
+    (s) => s.title?.toLowerCase() === 'savuisuus'
+  );
+  if (smokinessScale && typeof smokinessScale.value === 'number') {
+    smokiness = Math.max(0, Math.min(4, Math.round(smokinessScale.value)));
+    smokinessLabel = smokinessScale.label?.trim() || null;
+  }
+
+  return {
+    tasteProfile,
+    usageTips,
+    servingSuggestion: null,
+    foodPairings,
+    certificates,
+    ingredients,
+    smokiness,
+    smokinessLabel,
+  };
+}
+
+/**
+ * Parse Alko's stores API response into Store entities.
+ * Filters to physical Alko stores (outletType === "1").
+ * Exported for testing.
+ */
+export function parseStoresApiResponse(
+  apiData: StoreApiItem[],
+  referenceDate: Date = new Date()
+): Store[] {
+  if (!Array.isArray(apiData)) {
+    return [];
+  }
+
+  const todayStr = formatHelsinkiDate(referenceDate);
+  const tomorrowDate = new Date(referenceDate.getTime() + 24 * 60 * 60 * 1000);
+  const tomorrowStr = formatHelsinkiDate(tomorrowDate);
+  const now = Timestamp.now();
+
+  return apiData
+    .filter((item) => item.id && item.name && (!item.outletType || item.outletType === '1'))
+    .map((item) => {
+      const rawName = item.name.trim();
+      const name = rawName.toLowerCase().startsWith('alko ') ? rawName : `Alko ${rawName}`;
+
+      const todayEntry = item.openHours?.find((h) => h.date === todayStr);
+      const tomorrowEntry = item.openHours?.find((h) => h.date === tomorrowStr);
+
+      const openingHoursToday = normalizeOpeningHours(
+        todayEntry?.hours ?? item.openDays?.[0] ?? null
+      );
+      const openingHoursTomorrow = normalizeOpeningHours(
+        tomorrowEntry?.hours ?? item.openDays?.[1] ?? null
+      );
+
+      const coordinates =
+        typeof item.latitude === 'number' && typeof item.longitude === 'number'
+          ? { lat: item.latitude, lng: item.longitude }
+          : null;
+
+      return {
+        id: item.id,
+        name,
+        city: (item.city || item.postOffice || '').trim(),
+        address: (item.address || '').trim(),
+        postalCode: (item.postalCode || '').trim(),
+        coordinates,
+        storeLink: `/fi/myymalat-palvelut/${item.id}`,
+        phone: null,
+        email: null,
+        openingHoursToday,
+        openingHoursTomorrow,
+        updatedAt: now,
+      };
+    });
+}
+
+/**
+ * Convert an item from POST /api/search/product?lang=fi into a Product entity.
+ * Exported for testing.
+ */
+export function parseSearchProductToProduct(
+  item: SearchProductApiItem,
+  referenceTimeMs: number = Date.now()
+): Product {
+  const now = Timestamp.now();
+  const price = typeof item.price === 'number' ? item.price : 0;
+  const volume = typeof item.volume === 'number' ? item.volume : 0;
+  const pricePerLiter = volume > 0 ? Math.round((price / volume) * 100) / 100 : 0;
+
+  const bottleSize =
+    extractPipeLabel(item.packageSizes?.[0]) || (volume > 0 ? `${volume} l` : '');
+  const packagingType = extractPipeLabel(item.packageTypes?.[0]);
+  const closureType = extractPipeLabel(item.closures?.[0]);
+  const assortment = extractPipeLabel(item.selectionTypes?.[0]) || '';
+
+  // Last element of productGroupName is the canonical top-level type (e.g., ["mallasviskit", "viskit"] -> "viskit")
+  const type =
+    Array.isArray(item.productGroupName) && item.productGroupName.length > 0
+      ? item.productGroupName[item.productGroupName.length - 1]
+      : '';
+
+  const subtype =
+    item.tasteStyleName?.[0] || item.tasteStyleRtdName?.[0] || null;
+
+  const certLabels = (item.certificateClass || [])
+    .map((c) => extractPipeLabel(c))
+    .filter((c): c is string => Boolean(c));
+  const specialGroup = certLabels.length > 0 ? certLabels.join(', ') : null;
+
+  const grapeLabels = (item.grapes || [])
+    .map((g) => extractPipeLabel(g))
+    .filter((g): g is string => Boolean(g));
+  const grapes = grapeLabels.length > 0 ? grapeLabels.join(', ') : null;
+
+  const foodPairings =
+    Array.isArray(item.foodSymbolId) && item.foodSymbolId.length > 0
+      ? item.foodSymbolId.map(getFoodSymbolName)
+      : null;
+
+  const vintageMatch = item.name?.match(/\b(19\d{2}|20\d{2})\b/);
+  const vintage = vintageMatch ? parseInt(vintageMatch[1], 10) : null;
+
+  const THIRTY_DAYS_SEC = 30 * 24 * 60 * 60;
+  const isNew =
+    typeof item.onlineAvailabilityDatetimeTs === 'number' &&
+    referenceTimeMs / 1000 - item.onlineAvailabilityDatetimeTs <= THIRTY_DAYS_SEC &&
+    referenceTimeMs / 1000 - item.onlineAvailabilityDatetimeTs >= 0;
+
+  return {
+    id: item.id,
+    name: item.name || '',
+    producer: item.producer || '',
+    ean: '',
+    price,
+    pricePerLiter,
+    bottleSize,
+    packagingType,
+    closureType,
+    type,
+    subtype,
+    specialGroup,
+    beerType: item.beerStyleName?.[0] || null,
+    sortCode: 0,
+    country: item.countryName || '',
+    region: null,
+    vintage,
+    grapes,
+    labelNotes: null,
+    description: item.taste || null,
+    notes: item.additionalInfo?.trim() || null,
+    tasteProfile: item.taste || null,
+    usageTips: null,
+    servingSuggestion: null,
+    foodPairings,
+    certificates: certLabels.length > 0 ? certLabels : null,
+    ingredients: null,
+    smokiness: null,
+    smokinessLabel: null,
+    alcoholPercentage: typeof item.abv === 'number' ? item.abv : 0,
+    acids: null,
+    sugar: null,
+    energy: null,
+    originalGravity: null,
+    colorEBC: null,
+    bitternessEBU: null,
+    assortment,
+    isNew,
+    updatedAt: now,
+    createdAt: now,
+  };
+}
+
+/**
+ * Alko API client for store availability, product details, stores, and food pairing search.
+ * Uses Alko's official JSON REST APIs directly via fetch (no Playwright required).
  */
 export class AlkoScraper {
-  private browser: Browser | null = null;
-  private context: BrowserContext | null = null;
-  private page: Page | null = null;
-  private sessionEstablished = false;
   private rateLimiter: RateLimiter;
   private backoff: ExponentialBackoff;
   private cache: LRUCache<string, AvailabilityResult>;
@@ -93,149 +488,80 @@ export class AlkoScraper {
   }
 
   /**
-   * Initialize the browser
+   * Perform a JSON fetch against Alko.fi with standard headers and content-type validation
+   */
+  private async fetchAlkoJson<T>(
+    path: string,
+    options: { method?: 'GET' | 'POST'; body?: unknown; skipRateLimit?: boolean } = {}
+  ): Promise<T> {
+    if (!options.skipRateLimit) {
+      await this.rateLimiter.throttleWithJitter(500);
+    }
+
+    const url = path.startsWith('http') ? path : `${ALKO_BASE_URL}${path}`;
+    const headers: Record<string, string> = { ...ALKO_API_HEADERS };
+    let bodyStr: string | undefined;
+
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      bodyStr = JSON.stringify(options.body);
+    }
+
+    const response = await fetch(url, {
+      method: options.method || 'GET',
+      headers,
+      body: bodyStr,
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Alko API ${path} returned HTTP ${response.status} ${response.statusText}`);
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(`Alko API ${path} returned unexpected content-type: ${contentType}`);
+    }
+
+    return (await response.json()) as T;
+  }
+
+  /**
+   * No-op for backwards compatibility (no browser needed for Alko JSON APIs)
    */
   async init(): Promise<void> {
-    if (this.browser) {
-      return;
-    }
-
-    logger.info('Initializing Playwright browser');
-
-    this.browser = await chromium.launch({
-      headless: true,
-      args: [
-        // Anti-detection
-        '--disable-blink-features=AutomationControlled',
-        '--disable-features=IsolateOrigins,site-per-process',
-        // Required for Cloud Run / Docker
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',  // Use /tmp instead of /dev/shm (limited in containers)
-        '--disable-gpu',             // No GPU in Cloud Run
-        '--no-zygote',               // Disable zygote process (reduces memory)
-        '--single-process',          // Run in single process (more stable in containers)
-        // Performance optimizations
-        '--disable-extensions',
-        '--disable-background-networking',
-        '--disable-default-apps',
-        '--disable-sync',
-        '--disable-translate',
-        '--metrics-recording-only',
-        '--no-first-run',
-        '--safebrowsing-disable-auto-update',
-        // Memory optimizations
-        '--js-flags=--max-old-space-size=512',
-      ],
-    });
-
-    this.context = await this.browser.newContext({
-      userAgent:
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      viewport: { width: 1920, height: 1080 },
-      locale: 'fi-FI',
-      timezoneId: 'Europe/Helsinki',
-    });
-
-    this.page = await this.context.newPage();
-
-    // Inject stealth script to avoid detection
-    // Note: This runs in browser context so window/navigator are available
-    await this.page.addInitScript(`
-      Object.defineProperty(navigator, 'webdriver', {
-        get: () => undefined,
-      });
-      window.chrome = { runtime: {} };
-    `);
-
-    logger.info('Browser initialized');
+    return;
   }
 
   /**
-   * Establish a session with Alko.fi
+   * No-op for backwards compatibility
    */
   async establishSession(): Promise<void> {
-    if (!this.page) {
-      await this.init();
-    }
-
-    if (this.sessionEstablished) {
-      return;
-    }
-
-    logger.info('Establishing session with Alko.fi');
-
-    try {
-      await this.page!.goto('https://www.alko.fi/', {
-        waitUntil: 'domcontentloaded',
-        timeout: 60000,
-      });
-
-      // Wait for potential challenge scripts to execute
-      await this.page!.waitForTimeout(3000);
-
-      // Accept cookies if dialog appears - OneTrust cookie consent
-      try {
-        const cookieButton = await this.page!.$(
-          '#onetrust-accept-btn-handler, button:has-text("Hyväksy kaikki"), button[id*="cookie"], button[class*="cookie"]'
-        );
-        if (cookieButton) {
-          logger.info('Dismissing cookie consent');
-          await cookieButton.click();
-          await this.page!.waitForTimeout(1000);
-        }
-      } catch {
-        // Cookie dialog may not appear
-      }
-
-      this.sessionEstablished = true;
-      this.backoff.reset();
-      logger.info('Session established successfully');
-    } catch (error) {
-      logger.error('Failed to establish session', { error });
-      throw error;
-    }
+    return;
   }
 
   /**
-   * Get store availability for a product using Alko's availability API.
-   * The new alko.fi site exposes /api/product-api/availability/{productId}
-   * which returns JSON with store-level stock data.
+   * Get store availability for a product via Alko's availability JSON API:
+   * GET /api/product-api/availability/{productId}
    */
   async getProductAvailability(
     productId: string,
     productName?: string
   ): Promise<AvailabilityResult> {
-    // Check cache first
     const cached = this.cache.get(productId);
     if (cached) {
       logger.debug(`Cache hit for product ${productId}`);
       return { ...cached, fromCache: true };
     }
 
-    // Ensure we have a session
-    if (!this.sessionEstablished) {
-      await this.init();
-      await this.establishSession();
-    }
-
-    // Apply rate limiting
-    await this.rateLimiter.throttleWithJitter();
-
     logger.info(`Fetching availability for product ${productId} via API`);
 
     try {
-      // Call the availability API from the browser context (uses session cookies)
-      const apiData: AvailabilityApiResponse[] = await this.page!.evaluate(`
-        (async () => {
-          const resp = await fetch('/api/product-api/availability/${productId}');
-          if (!resp.ok) throw new Error('API returned ' + resp.status);
-          return resp.json();
-        })()
-      `);
+      const apiData = await this.fetchAlkoJson<AvailabilityApiResponse[]>(
+        `/api/product-api/availability/${encodeURIComponent(productId)}`
+      );
 
-      // Convert API response to StoreAvailability entities
-      const stores: StoreAvailability[] = parseAvailabilityApiResponse(productId, apiData);
+      const stores = parseAvailabilityApiResponse(productId, apiData);
 
       const result: AvailabilityResult = {
         productId,
@@ -245,10 +571,8 @@ export class AlkoScraper {
         fromCache: false,
       };
 
-      // Cache the result
       this.cache.set(productId, result);
 
-      // Save to Firestore
       if (stores.length > 0) {
         await this.firestore.upsertAvailability(stores);
       }
@@ -259,30 +583,20 @@ export class AlkoScraper {
       return result;
     } catch (error) {
       logger.error(`Failed to fetch availability for product ${productId}`, { error });
-
-      // Apply exponential backoff
       await this.backoff.wait();
-
-      // Reset session on persistent errors
-      if (this.backoff['attempt'] > 3) {
-        this.sessionEstablished = false;
-      }
-
       throw error;
     }
   }
 
   /**
-   * Get availability from cache or Firestore (without scraping)
+   * Get availability from cache or Firestore (without calling Alko API)
    */
   async getCachedAvailability(productId: string): Promise<AvailabilityResult | null> {
-    // Check memory cache
     const cached = this.cache.get(productId);
     if (cached) {
       return { ...cached, fromCache: true };
     }
 
-    // Check Firestore
     const stores = await this.firestore.getAvailability(productId);
     if (stores.length > 0) {
       const result: AvailabilityResult = {
@@ -293,9 +607,7 @@ export class AlkoScraper {
         fromCache: true,
       };
 
-      // Populate memory cache
       this.cache.set(productId, result);
-
       return result;
     }
 
@@ -303,123 +615,27 @@ export class AlkoScraper {
   }
 
   /**
-   * Scrape enriched product details from product page
-   * Includes taste profile, usage tips, serving suggestions, and food pairings
+   * Fetch enriched product details from Alko's product JSON API:
+   * GET /api/product-api/products/{productId}
    */
   async scrapeProductDetails(productId: string): Promise<EnrichedProductData | null> {
-    // Ensure we have a session
-    if (!this.sessionEstablished) {
-      await this.init();
-      await this.establishSession();
-    }
-
-    // Apply rate limiting
-    await this.rateLimiter.throttleWithJitter();
-
-    logger.info(`Scraping product details for ${productId}`);
+    logger.info(`Fetching product details for ${productId} via API`);
 
     try {
-      await this.page!.goto(`https://www.alko.fi/tuotteet/${productId}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
+      const apiData = await this.fetchAlkoJson<ProductApiResponse>(
+        `/api/product-api/products/${encodeURIComponent(productId)}`
+      );
 
-      await this.page!.waitForTimeout(2000);
-
-      const enrichedData: EnrichedProductData = await this.page!.evaluate(`
-        (() => {
-          const result = {
-            tasteProfile: null,
-            usageTips: null,
-            servingSuggestion: null,
-            foodPairings: [],
-            certificates: [],
-            ingredients: null,
-            smokiness: null,
-            smokinessLabel: null,
-          };
-
-          const bodyText = document.body.innerText || '';
-
-          // Extract taste profile (the short description under the product name)
-          // Format: "Punainen, keskitäyteläinen, vähätanniininen, makea, karhunvatukkainen..."
-          // Added Vaaleanruskea for liqueurs like Valhalla Cream
-          const tasteMatch = bodyText.match(/^[^\\n]*?((?:Punainen|Valkoinen|Rosee|Kullanvärinen|Meripihkan|Kirkas|Tumma|Vaalea|Vaaleanruskea|Täyteläinen|Keskitäyteläinen|Kevyt|Kuiva|Makea|Puolimakea)[^\\n]{10,200})/m);
-          if (tasteMatch) {
-            result.tasteProfile = tasteMatch[1].trim();
-          }
-
-          // Extract usage tips (KÄYTTÖVINKIT section)
-          const vinkkiMatch = bodyText.match(/KÄYTTÖVINKIT\\s*([^]*?)(?=TARJOILU|Tuotteen mahdollisesti|$)/i);
-          if (vinkkiMatch) {
-            result.usageTips = vinkkiMatch[1].trim().substring(0, 500);
-          }
-
-          // Extract serving suggestion (TARJOILU section)
-          const tarjoiluMatch = bodyText.match(/TARJOILU\\s*([^]*?)(?=Tuotteen mahdollisesti|Alko Oy|$)/i);
-          if (tarjoiluMatch) {
-            result.servingSuggestion = tarjoiluMatch[1].trim().substring(0, 500);
-          }
-
-          // Extract producer declared ingredients (TUOTTAJAN ILMOITTAMAT AINESOSAT section)
-          // Stop at the next uppercase section header (e.g., PAKKAUS, SULJENTA, KÄYTTÖ)
-          const ingredientsMatch = bodyText.match(/TUOTTAJAN ILMOITTAMAT AINESOSAT\\n([^]*?)(?=\\n[A-ZÄÖÅÜ][A-ZÄÖÅÜ\\/\\s]{2,}\\n|$)/);
-          if (ingredientsMatch) {
-            result.ingredients = ingredientsMatch[1].trim().substring(0, 1000);
-          }
-
-          // Extract whiskey smokiness level and label
-          // Structure: div.smokiness > div.smokiness-label + div.smokiness-icons > div.smokiness-icon.smokey (0-4)
-          const smokinessContainer = document.querySelector('.smokiness');
-          if (smokinessContainer) {
-            // Get label text
-            const labelEl = smokinessContainer.querySelector('.smokiness-label');
-            if (labelEl) {
-              result.smokinessLabel = labelEl.textContent?.trim() || null;
-            }
-
-            // Count icons with 'smokey' class (0-4)
-            const smokeyIcons = smokinessContainer.querySelectorAll('.smokiness-icon.smokey');
-            result.smokiness = smokeyIcons.length;
-          }
-
-          // Extract certification labels from ecological certificate elements
-          // These have class="ecological certificate link-tooltip" (not food pairings)
-          const certElements = document.querySelectorAll('.ecological.certificate.link-tooltip[aria-label]');
-          const seenCerts = new Set();
-
-          certElements.forEach(el => {
-            const ariaLabel = el.getAttribute('aria-label');
-            if (ariaLabel && !seenCerts.has(ariaLabel)) {
-              seenCerts.add(ariaLabel);
-              result.certificates.push(ariaLabel);
-            }
-          });
-
-          // Extract food pairing symbols from pdp-symbol-link elements with aria-label
-          // Only use aria-label as the source to avoid duplicates from foodSymbol_XXX class names
-          // which have slightly different formatting (e.g., "kana kalkkuna" vs "kana, kalkkuna")
-          // Exclude elements that are certificates (have .ecological.certificate class)
-          const foodSymbols = document.querySelectorAll('a.pdp-symbol-link[aria-label]:not(.ecological.certificate)');
-          const seenPairings = new Set();
-
-          foodSymbols.forEach(el => {
-            const ariaLabel = el.getAttribute('aria-label');
-            if (ariaLabel && !seenPairings.has(ariaLabel)) {
-              seenPairings.add(ariaLabel);
-              result.foodPairings.push(ariaLabel);
-            }
-          });
-
-          return result;
-        })()
-      `);
+      const enrichedData = parseProductApiResponse(apiData);
+      if (!enrichedData) {
+        logger.warn(`No product data returned for ${productId}`);
+        return null;
+      }
 
       this.backoff.reset();
-      logger.info(`Scraped product details for ${productId}`, {
+      logger.info(`Fetched product details for ${productId}`, {
         hasTaste: !!enrichedData.tasteProfile,
         hasTips: !!enrichedData.usageTips,
-        hasServing: !!enrichedData.servingSuggestion,
         hasIngredients: !!enrichedData.ingredients,
         pairingsCount: enrichedData.foodPairings.length,
         certificatesCount: enrichedData.certificates.length,
@@ -429,469 +645,89 @@ export class AlkoScraper {
 
       return enrichedData;
     } catch (error) {
-      logger.error(`Failed to scrape product details for ${productId}`, { error });
+      logger.error(`Failed to fetch product details for ${productId}`, { error });
       await this.backoff.wait();
-
-      if (this.backoff['attempt'] > 3) {
-        this.sessionEstablished = false;
-      }
-
       return null;
     }
   }
 
   /**
-   * Scraped store data from the page
-   */
-  private parseScrapedStore(data: {
-    name: string;
-    address: string;
-    link: string;
-    city?: string;
-    openingHoursToday?: string;
-    openingHoursTomorrow?: string;
-  }): Store | null {
-    // Extract store ID from link (e.g., "/myymalat-palvelut/2736?referMethod=..." or "/myymalat-palvelut/2736/")
-    const idMatch = data.link.match(/\/myymalat-palvelut\/(\d+)/);
-    if (!idMatch) {
-      return null;
-    }
-
-    const id = idMatch[1];
-
-    // Parse address to extract city and postal code
-    // Format: "Kauppakatu 32, 78200 Varkaus" or "Street, 00100 Helsinki"
-    const addressParts = data.address.split(',').map((s) => s.trim());
-    const street = addressParts[0] || '';
-    const postalAndCity = addressParts[1] || '';
-
-    // Extract postal code and city from "78200 Varkaus"
-    const postalMatch = postalAndCity.match(/^(\d{5})\s+(.+)$/);
-    let postalCode = '';
-    let city = data.city || '';
-
-    if (postalMatch) {
-      postalCode = postalMatch[1];
-      city = postalMatch[2];
-    } else if (postalAndCity) {
-      // Fallback if format is different
-      city = postalAndCity;
-    }
-
-    // Clean up store name (remove "Alko " prefix if present for consistency)
-    const name = data.name.trim();
-
-    return {
-      id,
-      name,
-      city,
-      address: street,
-      postalCode,
-      coordinates: null, // We don't scrape coordinates
-      storeLink: data.link,
-      phone: null, // Not available on listing page
-      email: null, // Not available on listing page
-      openingHoursToday: data.openingHoursToday || null,
-      openingHoursTomorrow: data.openingHoursTomorrow || null,
-      updatedAt: Timestamp.now(),
-    };
-  }
-
-  /**
-   * Scrape all Alko stores from the store listing page
+   * Fetch all Alko stores from Alko's stores JSON API:
+   * GET /api/stores?limit=500&skip=0
    */
   async scrapeStores(): Promise<Store[]> {
-    // Ensure we have a session
-    if (!this.sessionEstablished) {
-      await this.init();
-      await this.establishSession();
-    }
-
-    // Apply rate limiting
-    await this.rateLimiter.throttleWithJitter();
-
-    logger.info('Scraping Alko store listing');
+    logger.info('Fetching Alko stores via /api/stores');
 
     try {
-      // Navigate to store listing page
-      await this.page!.goto('https://www.alko.fi/myymalat-palvelut', {
-        waitUntil: 'domcontentloaded',
-        timeout: 60000,
-      });
+      const allItems: StoreApiItem[] = [];
+      const pageSize = 500;
+      let skip = 0;
 
-      // Wait for store list to load
-      await this.page!.waitForTimeout(3000);
+      while (true) {
+        const response = await this.fetchAlkoJson<StoresApiResponse>(
+          `/api/stores?limit=${pageSize}&skip=${skip}`,
+          { skipRateLimit: skip === 0 }
+        );
 
-      // Try to load all stores by scrolling or clicking "load more"
-      // Some pages use infinite scroll or pagination
-      let previousCount = 0;
-      let attempts = 0;
-      const maxAttempts = 10;
+        const batch = Array.isArray(response.data) ? response.data : [];
+        allItems.push(...batch);
 
-      while (attempts < maxAttempts) {
-        // Scroll to bottom to trigger lazy loading
-        await this.page!.evaluate('window.scrollTo(0, document.body.scrollHeight)');
-        await this.page!.waitForTimeout(1500);
-
-        // Try to click "Show more" or "Load more" button if it exists
-        try {
-          const loadMoreButton = await this.page!.$(
-            'button:has-text("Näytä lisää"), button:has-text("Lataa lisää"), button[class*="loadMore"], a:has-text("Näytä kaikki")'
-          );
-          if (loadMoreButton) {
-            await loadMoreButton.click();
-            await this.page!.waitForTimeout(2000);
-          }
-        } catch {
-          // No load more button
-        }
-
-        // Check current count
-        const currentCount = await this.page!.evaluate(`
-          document.querySelectorAll('[class*="store"], [class*="Store"], [data-testid*="store"], .store-item, .store-card, a[href*="/myymalat-palvelut/"]').length
-        `);
-
-        if (currentCount === previousCount) {
-          // No new stores loaded, we're done
+        if (batch.length < pageSize || allItems.length >= (response.totalAmount || 0)) {
           break;
         }
-
-        previousCount = currentCount as number;
-        attempts++;
+        skip += pageSize;
       }
 
-      // Extract store data using the actual page structure
-      // Store items are in div.store-list-item with class outletType_myymalat
-      const scrapedData: Array<{
-        name: string;
-        address: string;
-        link: string;
-        city?: string;
-        openingHoursToday?: string;
-        openingHoursTomorrow?: string;
-      }> = await this.page!.evaluate(`
-        (() => {
-          const stores = [];
-          const seenIds = new Set();
+      const stores = parseStoresApiResponse(allItems);
+      logger.info(`Parsed ${stores.length} Alko stores from ${allItems.length} outlets`);
 
-          // Primary strategy: div.store-list-item elements
-          const storeItems = document.querySelectorAll('div.store-list-item');
-
-          storeItems.forEach((item) => {
-            // Find the store link (contains store ID)
-            const linkEl = item.querySelector('a[href*="/myymalat-palvelut/"]');
-            if (!linkEl) return;
-
-            const link = linkEl.getAttribute('href') || '';
-
-            // Extract store ID to deduplicate
-            const idMatch = link.match(/\\/myymalat-palvelut\\/(\\d+)/);
-            if (!idMatch) return;
-
-            const storeId = idMatch[1];
-            if (seenIds.has(storeId)) return;
-            seenIds.add(storeId);
-
-            // Get store name - look for the store name link or heading
-            // The store name appears multiple times, find the one with just the name
-            const nameLinks = item.querySelectorAll('a[href*="/myymalat-palvelut/"]');
-            let name = '';
-            for (const nl of nameLinks) {
-              const text = nl.textContent?.trim() || '';
-              // Skip generic texts like "MYYMÄLÄ" or "NÄYTÄ LISÄTIEDOT"
-              if (text && !text.match(/^(MYYMÄLÄ|NOUTOPISTE|NÄYTÄ|LISÄTIEDOT)/i) && text.startsWith('Alko')) {
-                name = text;
-                break;
-              }
-            }
-
-            if (!name) {
-              // Fallback: find any link text starting with "Alko"
-              const allText = item.textContent || '';
-              const alkoMatch = allText.match(/Alko [^\\n]+/);
-              if (alkoMatch) {
-                name = alkoMatch[0].trim();
-              }
-            }
-
-            // Get address - look for text after "Osoite:"
-            const itemText = item.textContent || '';
-            let address = '';
-            let city = '';
-
-            const addressMatch = itemText.match(/Osoite:\\s*([^,]+),\\s*(\\d{5})\\s+([A-ZÄÖÅ]+)/i);
-            if (addressMatch) {
-              address = addressMatch[1].trim() + ', ' + addressMatch[2] + ' ' + addressMatch[3];
-              city = addressMatch[3];
-            }
-
-            // Get opening hours - format: "Auki tänään:9-20" or "Auki tänään:SULJETTU"
-            let openingHoursToday = null;
-            let openingHoursTomorrow = null;
-
-            const todayMatch = itemText.match(/Auki tänään[:\\s]*([\\d-]+|SULJETTU)/i);
-            if (todayMatch) {
-              openingHoursToday = todayMatch[1].trim();
-            }
-
-            const tomorrowMatch = itemText.match(/Auki huomenna[:\\s]*([\\d-]+|SULJETTU)/i);
-            if (tomorrowMatch) {
-              openingHoursTomorrow = tomorrowMatch[1].trim();
-            }
-
-            if (name && link) {
-              stores.push({
-                name: name.replace(/\\s+/g, ' ').trim(),
-                address: address.replace(/\\s+/g, ' ').trim(),
-                link: link.split('?')[0], // Remove query params
-                city,
-                openingHoursToday,
-                openingHoursTomorrow,
-              });
-            }
-          });
-
-          return stores;
-        })()
-      `);
-
-      logger.info(`Found ${scrapedData.length} store entries on page`);
-
-      // Parse and validate store data
-      const stores: Store[] = [];
-      for (const data of scrapedData) {
-        const store = this.parseScrapedStore(data);
-        if (store) {
-          stores.push(store);
-        }
-      }
-
-      // If we didn't find stores with the above approach, try scraping individual store pages
-      // by looking for store links
-      if (stores.length === 0) {
-        logger.info('No stores found with primary method, trying to extract store links');
-
-        const storeLinks: string[] = await this.page!.evaluate(`
-          (() => {
-            const links = [];
-            const seenIds = new Set();
-            const anchors = document.querySelectorAll('a[href*="/myymalat-palvelut/"]');
-            anchors.forEach((a) => {
-              const href = a.getAttribute('href') || '';
-              const match = href.match(/\\/myymalat-palvelut\\/(\\d+)/);
-              if (match && !seenIds.has(match[1])) {
-                seenIds.add(match[1]);
-                // Return clean link without query params
-                links.push('/myymalat-palvelut/' + match[1]);
-              }
-            });
-            return links;
-          })()
-        `);
-
-        logger.info(`Found ${storeLinks.length} store links to scrape`);
-
-        // Scrape a sample of stores (to avoid overloading)
-        const sampleSize = Math.min(storeLinks.length, 20);
-        for (let i = 0; i < sampleSize; i++) {
-          await this.rateLimiter.throttleWithJitter();
-          const store = await this.scrapeIndividualStore(storeLinks[i]);
-          if (store) {
-            stores.push(store);
-          }
-        }
-      }
-
-      // Save stores to Firestore
       if (stores.length > 0) {
-        for (const store of stores) {
-          await this.firestore.upsertStore(store);
-        }
+        await this.firestore.upsertStores(stores);
         logger.info(`Saved ${stores.length} stores to Firestore`);
       }
 
       this.backoff.reset();
       return stores;
     } catch (error) {
-      logger.error('Failed to scrape stores', { error });
+      logger.error('Failed to fetch stores', { error });
       await this.backoff.wait();
-
-      if (this.backoff['attempt'] > 3) {
-        this.sessionEstablished = false;
-      }
-
       throw error;
     }
   }
 
   /**
-   * Scrape an individual store page for details
-   */
-  private async scrapeIndividualStore(storeLink: string): Promise<Store | null> {
-    try {
-      const fullUrl = storeLink.startsWith('http')
-        ? storeLink
-        : `https://www.alko.fi${storeLink}`;
-
-      await this.page!.goto(fullUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
-
-      await this.page!.waitForTimeout(2000);
-
-      const storeData: {
-        name: string;
-        address: string;
-        city: string;
-        postalCode: string;
-        phone: string | null;
-        email: string | null;
-        openingHoursToday: string | null;
-      } | null = await this.page!.evaluate(`
-        (() => {
-          // Try to extract store name
-          const nameEl = document.querySelector('h1, [class*="storeName"], [class*="store-name"]');
-          const name = nameEl?.textContent?.trim().split(',')[0] || '';
-
-          // Get all body text for parsing
-          const bodyText = document.body.innerText || '';
-
-          // Try to extract address from structured data
-          const addressMatch = bodyText.match(/([A-Za-zÄÖÅäöå\\s]+\\s+\\d+[A-Za-z]?),\\s*(\\d{5})\\s+([A-ZÄÖÅ]+)/);
-          let street = '';
-          let postalCode = '';
-          let city = '';
-
-          if (addressMatch) {
-            street = addressMatch[1].trim();
-            postalCode = addressMatch[2];
-            city = addressMatch[3];
-          }
-
-          // Extract phone number
-          const phoneMatch = bodyText.match(/\\+358\\s*\\d+\\s*\\d+\\s*\\d+/);
-          const phone = phoneMatch ? phoneMatch[0].replace(/\\s+/g, ' ') : null;
-
-          // Extract email
-          const emailMatch = bodyText.match(/[a-z]+@alko\\.fi/i);
-          const email = emailMatch ? emailMatch[0] : null;
-
-          // Extract today's opening hours from the schedule
-          // Format: "ti 30.12 10-21" or "to 01.01 SULJETTU"
-          const today = new Date();
-          const dayNames = ['su', 'ma', 'ti', 'ke', 'to', 'pe', 'la'];
-          const todayAbbr = dayNames[today.getDay()];
-          const todayDate = today.getDate().toString().padStart(2, '0') + '.' + (today.getMonth() + 1).toString().padStart(2, '0');
-
-          let openingHoursToday = null;
-          const hoursMatch = bodyText.match(new RegExp(todayAbbr + '\\\\s+' + todayDate + '\\\\s+(\\\\d+-\\\\d+|SULJETTU)', 'i'));
-          if (hoursMatch) {
-            openingHoursToday = hoursMatch[1];
-          }
-
-          if (!name) return null;
-
-          return {
-            name,
-            address: street,
-            city,
-            postalCode,
-            phone,
-            email,
-            openingHoursToday,
-          };
-        })()
-      `);
-
-      if (!storeData) {
-        return null;
-      }
-
-      // Extract store ID from URL
-      const idMatch = storeLink.match(/\/myymalat-palvelut\/(\d+)/);
-      if (!idMatch) {
-        return null;
-      }
-
-      return {
-        id: idMatch[1],
-        name: storeData.name,
-        city: storeData.city,
-        address: storeData.address,
-        postalCode: storeData.postalCode,
-        coordinates: null,
-        storeLink,
-        phone: storeData.phone,
-        email: storeData.email,
-        openingHoursToday: storeData.openingHoursToday,
-        openingHoursTomorrow: null, // Would need to calculate from schedule
-        updatedAt: Timestamp.now(),
-      };
-    } catch (error) {
-      logger.error(`Failed to scrape store ${storeLink}`, { error });
-      return null;
-    }
-  }
-
-  /**
-   * Search products by food symbol (food pairing)
-   * Returns an array of product IDs that pair well with the specified food
+   * Search products by food symbol via Alko's search API:
+   * POST /api/search/product?lang=fi
    */
   async searchByFoodSymbol(
     foodSymbolId: string,
     limit: number = 20
   ): Promise<string[]> {
-    // Ensure we have a session
-    if (!this.sessionEstablished) {
-      await this.init();
-      await this.establishSession();
-    }
-
-    // Apply rate limiting
-    await this.rateLimiter.throttleWithJitter();
-
-    logger.info(`Searching products by food symbol: ${foodSymbolId}`);
+    logger.info(`Searching products by food symbol via API: ${foodSymbolId}`);
 
     try {
-      // Build the search URL with food symbol filter
-      // Format: SearchParameter contains URL-encoded query with foodSymbolId
-      // Note: ContextCategoryUUID is not required - Intershop search works without it
-      const searchParams = `@QueryTerm=*&${foodSymbolId}&OnlineFlag=1`;
-      const encodedParams = encodeURIComponent(searchParams);
-      const pageSize = Math.min(limit, 48); // Alko max is 48 per page
-      const url = `https://www.alko.fi/tuotteet/tuotelistaus?SearchTerm=*&PageSize=${pageSize}&SearchParameter=${encodedParams}`;
+      const top = Math.min(Math.max(limit, 1), 100);
+      const response = await this.fetchAlkoJson<SearchProductApiResponse>(
+        '/api/search/product?lang=fi',
+        {
+          method: 'POST',
+          body: {
+            filters: [
+              {
+                field: 'foodSymbolId',
+                value: [foodSymbolId],
+                method: 'eq',
+              },
+            ],
+            skip: 0,
+            top,
+          },
+        }
+      );
 
-      await this.page!.goto(url, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
-
-      await this.page!.waitForTimeout(3000);
-
-      // Extract product IDs from the search results
-      // Product tiles have links like /tuotteet/123456
-      const productIds: string[] = await this.page!.evaluate(`
-        (() => {
-          const ids = [];
-          const seenIds = new Set();
-
-          // Find all product links
-          const productLinks = document.querySelectorAll('a[href*="/tuotteet/"]');
-
-          productLinks.forEach(link => {
-            const href = link.getAttribute('href') || '';
-            // Extract product ID (6-digit number)
-            const match = href.match(/\\/tuotteet\\/(\\d{6})/);
-            if (match && !seenIds.has(match[1])) {
-              seenIds.add(match[1]);
-              ids.push(match[1]);
-            }
-          });
-
-          return ids;
-        })()
-      `);
+      const productIds = (response.value || [])
+        .map((item) => item.id)
+        .filter((id): id is string => Boolean(id));
 
       this.backoff.reset();
       logger.info(`Found ${productIds.length} products for food symbol ${foodSymbolId}`);
@@ -900,34 +736,72 @@ export class AlkoScraper {
     } catch (error) {
       logger.error(`Failed to search by food symbol ${foodSymbolId}`, { error });
       await this.backoff.wait();
-
-      if (this.backoff['attempt'] > 3) {
-        this.sessionEstablished = false;
-      }
-
       throw error;
     }
   }
 
   /**
-   * Close the browser
+   * Fetch the full Alko product catalog via paginated POST /api/search/product?lang=fi
    */
-  async close(): Promise<void> {
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-      this.context = null;
-      this.page = null;
-      this.sessionEstablished = false;
-      logger.info('Browser closed');
+  async fetchAllProducts(): Promise<Product[]> {
+    logger.info('Fetching full Alko product catalog via /api/search/product');
+
+    const products: Product[] = [];
+    const seenIds = new Set<string>();
+    const pageSize = 1000;
+    let skip = 0;
+    let totalCount = Infinity;
+
+    while (skip < totalCount) {
+      const response = await this.fetchAlkoJson<SearchProductApiResponse>(
+        '/api/search/product?lang=fi',
+        {
+          method: 'POST',
+          body: { skip, top: pageSize },
+          skipRateLimit: skip === 0,
+        }
+      );
+
+      if (typeof response['@odata.count'] === 'number') {
+        totalCount = response['@odata.count'];
+      }
+
+      const items = response.value || [];
+      if (items.length === 0) {
+        break;
+      }
+
+      for (const item of items) {
+        if (item.id && !seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          products.push(parseSearchProductToProduct(item));
+        }
+      }
+
+      logger.info(`Fetched catalog page: ${products.length}/${totalCount} products`);
+      skip += items.length;
+
+      if (items.length < pageSize) {
+        break;
+      }
     }
+
+    this.backoff.reset();
+    return products;
   }
 
   /**
-   * Check if the scraper is initialized
+   * Close resources (no-op since fetch is stateless)
+   */
+  async close(): Promise<void> {
+    return;
+  }
+
+  /**
+   * Always ready when using stateless JSON APIs
    */
   isInitialized(): boolean {
-    return this.browser !== null && this.sessionEstablished;
+    return true;
   }
 }
 

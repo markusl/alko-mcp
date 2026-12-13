@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { getVivinoScraper } from '../services/vivino-scraper.js';
+import { getVivinoScraper, validateVivinoUrl } from '../services/vivino-scraper.js';
 import { logger } from '../utils/logger.js';
 import type { VivinoRatingResult } from '../types/vivino.js';
 
@@ -39,8 +39,9 @@ export async function getVivinoRating(input: GetVivinoRatingInput): Promise<Vivi
     let result: VivinoRatingResult;
 
     if (input.vivinoUrl) {
-      // Fetch rating from direct URL
-      result = await scraper.getRatingByUrl(input.vivinoUrl);
+      // Validate URL before scraping (prevents SSRF)
+      const safeUrl = validateVivinoUrl(input.vivinoUrl);
+      result = await scraper.getRatingByUrl(safeUrl);
     } else if (input.wineName) {
       // Search by wine name
       result = await scraper.getWineRating(input.wineName, input.winery);

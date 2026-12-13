@@ -13,6 +13,7 @@ export interface StoreAvailability {
   productId: string;
   storeId: string;
   storeName: string;
+  city?: string;           // Store city from availability API (e.g., "HELSINKI")
   storeLink: string;
   quantity: number;        // Stock amount
   status: AvailabilityStatus;

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Timestamp } from '@google-cloud/firestore';
 import { getFirestoreService } from '../services/firestore.js';
 import { getDataSyncService, ensureData } from '../services/data-sync.js';
+import { formatHelsinkiDate } from '../services/scraper.js';
 import { logger } from '../utils/logger.js';
 import type { Store } from '../types/index.js';
 
@@ -19,30 +20,50 @@ export const getStoreHoursSchema = z.object({
 export type GetStoreHoursInput = z.infer<typeof getStoreHoursSchema>;
 
 /**
- * Check if a store is currently open based on opening hours
+ * Get current hour (0-23) in Europe/Helsinki timezone
  */
-function isStoreOpenNow(openingHours: string | null): boolean {
-  if (!openingHours || openingHours === 'SULJETTU') {
+function getHelsinkiHour(now: Date = new Date()): number {
+  const hourStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Helsinki',
+    hour: '2-digit',
+    hour12: false,
+  }).format(now);
+  const hour = parseInt(hourStr, 10);
+  return hour === 24 ? 0 : hour;
+}
+
+/**
+ * Check if a store is currently open based on opening hours in Finnish time (Europe/Helsinki).
+ * Handles both ASCII hyphen ("9-20") and Unicode en-dash ("9–20"),
+ * as well as closed markers ("SULJETTU" and "Kiinni").
+ */
+export function isStoreOpenNow(openingHours: string | null, now: Date = new Date()): boolean {
+  if (!openingHours) {
     return false;
   }
 
-  const match = openingHours.match(/(\d{1,2})-(\d{1,2})/);
+  const normalized = openingHours.trim().toLowerCase();
+  if (!normalized || normalized === 'suljettu' || normalized === 'kiinni') {
+    return false;
+  }
+
+  const match = openingHours.match(/(\d{1,2})\s*[-–—]\s*(\d{1,2})/);
   if (!match) {
     return false;
   }
 
   const openHour = parseInt(match[1], 10);
   const closeHour = parseInt(match[2], 10);
-  const currentHour = new Date().getHours();
+  const currentHour = getHelsinkiHour(now);
 
   return currentHour >= openHour && currentHour < closeHour;
 }
 
 /**
- * Check if a store's data is stale (not updated today).
- * Opening hours are only valid for the day they were scraped.
+ * Check if a store's data is stale (not updated today in Europe/Helsinki timezone).
+ * Opening hours are only valid for the day they were fetched.
  */
-function isStoreDataStale(store: Store): boolean {
+export function isStoreDataStale(store: Store, now: Date = new Date()): boolean {
   if (!store.updatedAt) {
     return true;
   }
@@ -51,14 +72,7 @@ function isStoreDataStale(store: Store): boolean {
     ? store.updatedAt.toDate()
     : new Date(store.updatedAt as unknown as string);
 
-  const today = new Date();
-
-  // Compare dates (ignoring time)
-  return (
-    updatedDate.getFullYear() !== today.getFullYear() ||
-    updatedDate.getMonth() !== today.getMonth() ||
-    updatedDate.getDate() !== today.getDate()
-  );
+  return formatHelsinkiDate(updatedDate) !== formatHelsinkiDate(now);
 }
 
 /**
@@ -85,26 +99,25 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
   logger.info('Getting store hours', { input });
 
   const firestore = getFirestoreService();
+  const MAX_STORES_FETCH = 500; // Finland has ~360 Alko stores
 
   let stores: Store[];
 
   if (input.storeId) {
-    // Get specific store by ID
     const store = await firestore.getStore(input.storeId);
     stores = store ? [store] : [];
   } else {
-    // List stores with optional city filter
-    stores = await firestore.listStores(input.city, 200); // Get more to filter
+    stores = await firestore.listStores(input.city, MAX_STORES_FETCH);
   }
 
   // Filter by store name if provided
   if (input.storeName) {
     const searchTerm = input.storeName.toLowerCase();
-    stores = stores.filter(s => s.name.toLowerCase().includes(searchTerm));
+    stores = stores.filter((s) => s.name.toLowerCase().includes(searchTerm));
   }
 
   // Check if store data is stale and auto-refresh if needed
-  const hasStaleData = stores.length > 0 && stores.some(isStoreDataStale);
+  const hasStaleData = stores.length > 0 && stores.some((s) => isStoreDataStale(s));
   let refreshed = false;
   let refreshError: string | null = null;
 
@@ -112,7 +125,13 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     logger.info('Store data is stale, refreshing from Alko.fi...');
     try {
       const dataSync = getDataSyncService();
-      await dataSync.syncStores();
+      const syncResult = await dataSync.syncStores();
+
+      if (syncResult && syncResult.success === false) {
+        const msg = syncResult.errors?.join('; ') || 'Store sync returned unsuccessful status';
+        throw new Error(msg);
+      }
+
       refreshed = true;
 
       // Re-fetch stores after refresh
@@ -120,13 +139,13 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
         const store = await firestore.getStore(input.storeId);
         stores = store ? [store] : [];
       } else {
-        stores = await firestore.listStores(input.city, 200);
+        stores = await firestore.listStores(input.city, MAX_STORES_FETCH);
       }
 
       // Re-apply name filter
       if (input.storeName) {
         const searchTerm = input.storeName.toLowerCase();
-        stores = stores.filter(s => s.name.toLowerCase().includes(searchTerm));
+        stores = stores.filter((s) => s.name.toLowerCase().includes(searchTerm));
       }
 
       logger.info('Store data refreshed successfully');
@@ -137,10 +156,10 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     }
   }
 
-  // Determine the data freshness after potential refresh
-  const isDataStale = stores.length > 0 && stores.some(isStoreDataStale);
+  const now = new Date();
+  const isDataStale = stores.length > 0 && stores.some((s) => isStoreDataStale(s, now));
 
-  // Get the oldest update timestamp for dataAsOf
+  // Get the oldest update timestamp for dataAsOf (in Helsinki date)
   let dataAsOf: string | null = null;
   if (stores.length > 0) {
     const oldestUpdate = stores.reduce((oldest, store) => {
@@ -153,14 +172,13 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
     }, null as Date | null);
 
     if (oldestUpdate) {
-      dataAsOf = oldestUpdate.toISOString().split('T')[0]; // YYYY-MM-DD format
+      dataAsOf = formatHelsinkiDate(oldestUpdate);
     }
   }
 
   // Map to result format with isOpenNow
-  // If data is still stale (refresh failed), hours are unreliable
-  let results = stores.map(store => {
-    const storeIsStale = isStoreDataStale(store);
+  let results = stores.map((store) => {
+    const storeIsStale = isStoreDataStale(store, now);
     return {
       id: store.id,
       name: store.name,
@@ -168,24 +186,25 @@ export async function getStoreHours(input: GetStoreHoursInput): Promise<{
       address: `${store.address}, ${store.postalCode}`,
       openingHoursToday: storeIsStale ? null : store.openingHoursToday,
       openingHoursTomorrow: storeIsStale ? null : store.openingHoursTomorrow,
-      isOpenNow: storeIsStale ? false : isStoreOpenNow(store.openingHoursToday),
+      isOpenNow: storeIsStale ? false : isStoreOpenNow(store.openingHoursToday, now),
     };
   });
 
-  // Filter to only open stores if requested
   if (input.openNow) {
-    results = results.filter(s => s.isOpenNow);
+    results = results.filter((s) => s.isOpenNow);
   }
 
-  // Apply limit
   results = results.slice(0, input.limit);
 
-  const now = new Date();
-  const currentTime = now.toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit' });
+  const currentTime = now.toLocaleTimeString('fi-FI', {
+    timeZone: 'Europe/Helsinki',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 
   logger.info('Store hours retrieved', {
     found: results.length,
-    openNow: results.filter(s => s.isOpenNow).length,
+    openNow: results.filter((s) => s.isOpenNow).length,
     staleData: isDataStale,
     refreshed,
   });

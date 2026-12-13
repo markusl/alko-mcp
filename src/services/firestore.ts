@@ -107,14 +107,39 @@ export class FirestoreService {
   ): Promise<ProductSearchResult> {
     const { sortBy = 'name', sortOrder = 'asc', limit = 20, offset = 0 } = options;
 
-    // If doing a text search, we need to scan all documents
-    // Firestore doesn't support full-text search, so we fetch all and filter client-side
-    // With ~12,000 products, this is acceptable; for larger catalogs consider Algolia/Elasticsearch
-    const fetchLimit = filters.query ? 15000 : limit + 1;
+    // Map API sortBy key to actual Firestore field name
+    const sortFieldMap: Record<NonNullable<ProductSearchOptions['sortBy']>, keyof Product> = {
+      name: 'name',
+      price: 'price',
+      alcohol: 'alcoholPercentage',
+      pricePerLiter: 'pricePerLiter',
+    };
+    const sortField = sortFieldMap[sortBy] || 'name';
 
-    let query = this.db.collection('products').limit(fetchLimit);
+    const hasPriceRange = filters.minPrice !== undefined || filters.maxPrice !== undefined;
+    const hasAlcoholRange = filters.minAlcohol !== undefined || filters.maxAlcohol !== undefined;
 
-    // Apply filters
+    // Client-side scan is needed whenever:
+    // - full-text query, region, organic/vegan, or smokiness filters are used
+    // - offset > 0 (Firestore limit-only queries cannot skip without cursors)
+    // - range filters span multiple fields or differ from the sort field (avoids Firestore inequality/composite index errors)
+    const needsClientFilter =
+      Boolean(filters.query) ||
+      Boolean(filters.region) ||
+      Boolean(filters.isOrganic) ||
+      Boolean(filters.isVegan) ||
+      filters.minSmokiness !== undefined ||
+      filters.maxSmokiness !== undefined ||
+      offset > 0 ||
+      (hasPriceRange && hasAlcoholRange) ||
+      (hasPriceRange && sortField !== 'price') ||
+      (hasAlcoholRange && sortField !== 'alcoholPercentage');
+
+    const fetchLimit = needsClientFilter ? 15000 : limit + 1;
+
+    let query: FirebaseFirestore.Query = this.db.collection('products');
+
+    // Equality filters pushed down to Firestore
     if (filters.type) {
       query = query.where('type', '==', filters.type);
     }
@@ -124,7 +149,7 @@ export class FirestoreService {
     if (filters.assortment) {
       query = query.where('assortment', '==', filters.assortment);
     }
-    if (filters.specialGroup) {
+    if (filters.specialGroup && !filters.isOrganic && !filters.isVegan) {
       query = query.where('specialGroup', '==', filters.specialGroup);
     }
     if (filters.beerType) {
@@ -133,36 +158,80 @@ export class FirestoreService {
     if (filters.isNew !== undefined) {
       query = query.where('isNew', '==', filters.isNew);
     }
-    if (filters.minPrice !== undefined) {
-      query = query.where('price', '>=', filters.minPrice);
-    }
-    if (filters.maxPrice !== undefined) {
-      query = query.where('price', '<=', filters.maxPrice);
-    }
-    if (filters.minAlcohol !== undefined) {
-      query = query.where('alcoholPercentage', '>=', filters.minAlcohol);
-    }
-    if (filters.maxAlcohol !== undefined) {
-      query = query.where('alcoholPercentage', '<=', filters.maxAlcohol);
+
+    // Only push range filters and orderBy to Firestore on the fast path
+    // to prevent composite index / inequality-orderBy failures on real Firestore
+    if (!needsClientFilter) {
+      if (filters.minPrice !== undefined) {
+        query = query.where('price', '>=', filters.minPrice);
+      }
+      if (filters.maxPrice !== undefined) {
+        query = query.where('price', '<=', filters.maxPrice);
+      }
+      if (filters.minAlcohol !== undefined) {
+        query = query.where('alcoholPercentage', '>=', filters.minAlcohol);
+      }
+      if (filters.maxAlcohol !== undefined) {
+        query = query.where('alcoholPercentage', '<=', filters.maxAlcohol);
+      }
+      query = query.orderBy(sortField, sortOrder);
     }
 
-    // Apply sorting (only used when no text query, otherwise we sort by relevance)
-    query = query.orderBy(sortBy, sortOrder);
+    query = query.limit(fetchLimit);
 
     // Execute query
     const snapshot = await query.get();
     let products = snapshot.docs.map((doc) => doc.data() as Product);
 
+    // Apply client-side filters when needed
+    if (needsClientFilter) {
+      if (filters.minPrice !== undefined) {
+        products = products.filter((p) => p.price >= filters.minPrice!);
+      }
+      if (filters.maxPrice !== undefined) {
+        products = products.filter((p) => p.price <= filters.maxPrice!);
+      }
+      if (filters.minAlcohol !== undefined) {
+        products = products.filter((p) => p.alcoholPercentage >= filters.minAlcohol!);
+      }
+      if (filters.maxAlcohol !== undefined) {
+        products = products.filter((p) => p.alcoholPercentage <= filters.maxAlcohol!);
+      }
+      if (filters.region) {
+        const regionLower = filters.region.toLowerCase();
+        products = products.filter((p) => p.region?.toLowerCase().includes(regionLower));
+      }
+      if (filters.specialGroup) {
+        const sgLower = filters.specialGroup.toLowerCase();
+        products = products.filter(
+          (p) =>
+            p.specialGroup?.toLowerCase().includes(sgLower) ||
+            p.certificates?.some((c) => c.toLowerCase().includes(sgLower))
+        );
+      }
+      if (filters.isOrganic) {
+        products = products.filter(
+          (p) =>
+            p.specialGroup?.toLowerCase().includes('luomu') ||
+            p.certificates?.some((c) => c.toLowerCase().includes('luomu'))
+        );
+      }
+      if (filters.isVegan) {
+        products = products.filter(
+          (p) =>
+            p.specialGroup?.toLowerCase().includes('vegaaneille') ||
+            p.notes?.toLowerCase().includes('vegaaneille') ||
+            p.certificates?.some((c) => c.toLowerCase().includes('vegaaneille'))
+        );
+      }
+    }
+
     // Text search filter with relevance scoring
-    // Splits query into words and checks if ALL words match in ANY searchable field
-    // Then sorts by relevance score so best matches appear first
     if (filters.query) {
       const queryLower = filters.query.toLowerCase();
       const queryWords = queryLower.split(/\s+/).filter((w) => w.length > 0);
 
-      // Filter products that match all query words
       const matchedProducts = products.filter((p) => {
-        // Combine all searchable fields into one string
         const searchableText = [
           p.name,
           p.producer,
@@ -177,21 +246,29 @@ export class FirestoreService {
           .join(' ')
           .toLowerCase();
 
-        // All query words must be found somewhere in the searchable text
         return queryWords.every((word) => searchableText.includes(word));
       });
 
-      // Sort by relevance score (highest first), then by name for stable ordering
       products = matchedProducts
-        .map(p => ({ product: p, score: this.calculateRelevanceScore(p, queryLower, queryWords) }))
+        .map((p) => ({ product: p, score: this.calculateRelevanceScore(p, queryLower, queryWords) }))
         .sort((a, b) => {
           if (b.score !== a.score) {
             return b.score - a.score;
           }
-          // Secondary sort by name for stable ordering
           return a.product.name.localeCompare(b.product.name, 'fi');
         })
-        .map(item => item.product);
+        .map((item) => item.product);
+    } else if (needsClientFilter) {
+      // Sort client-side when not sorting by text relevance
+      const dir = sortOrder === 'desc' ? -1 : 1;
+      products.sort((a, b) => {
+        const av = a[sortField];
+        const bv = b[sortField];
+        if (typeof av === 'number' && typeof bv === 'number') {
+          return (av - bv) * dir;
+        }
+        return String(av ?? '').localeCompare(String(bv ?? ''), 'fi') * dir;
+      });
     }
 
     // Apply smokiness filters client-side (smokiness is nullable for non-whiskey products)
@@ -202,16 +279,14 @@ export class FirestoreService {
       products = products.filter((p) => p.smokiness !== null && p.smokiness <= filters.maxSmokiness!);
     }
 
-    // Calculate total after filtering
+    // Calculate total and pagination
     const total = products.length;
-
-    // Apply pagination after client-side filtering
     const paginatedProducts = products.slice(offset, offset + limit);
     const hasMore = total > offset + limit;
 
     return {
       products: paginatedProducts,
-      total,
+      total: needsClientFilter ? total : Math.min(total, limit),
       limit,
       offset,
       hasMore,
@@ -219,7 +294,7 @@ export class FirestoreService {
   }
 
   /**
-   * Upsert products in batch
+   * Upsert products in batch using bulk getAll() and preserving existing enriched fields
    */
   async upsertProducts(products: Product[]): Promise<{ added: number; updated: number }> {
     const BATCH_SIZE = 500; // Firestore limit is 500 operations per batch
@@ -229,26 +304,44 @@ export class FirestoreService {
     for (let i = 0; i < products.length; i += BATCH_SIZE) {
       const batch: WriteBatch = this.db.batch();
       const chunk = products.slice(i, i + BATCH_SIZE);
+      const refs = chunk.map((product) => this.db.collection('products').doc(product.id));
 
-      for (const product of chunk) {
-        const ref = this.db.collection('products').doc(product.id);
-        const existing = await ref.get();
+      // Bulk-fetch existing documents in one RPC instead of N sequential gets
+      const existingDocs = refs.length > 0 ? await this.db.getAll(...refs) : [];
+      const now = Timestamp.now();
 
-        if (existing.exists) {
-          // Update: preserve createdAt
+      for (let j = 0; j < chunk.length; j++) {
+        const product = chunk[j];
+        const ref = refs[j];
+        const existing = existingDocs[j];
+
+        if (existing && existing.exists) {
           const existingData = existing.data() as Product;
           batch.set(ref, {
             ...product,
-            createdAt: existingData.createdAt,
-            updatedAt: Timestamp.now(),
+            // Preserve previously scraped enriched fields if incoming sync doesn't have them
+            tasteProfile: product.tasteProfile ?? existingData.tasteProfile ?? null,
+            usageTips: product.usageTips ?? existingData.usageTips ?? null,
+            servingSuggestion: product.servingSuggestion ?? existingData.servingSuggestion ?? null,
+            foodPairings: product.foodPairings ?? existingData.foodPairings ?? null,
+            certificates: product.certificates ?? existingData.certificates ?? null,
+            ingredients: product.ingredients ?? existingData.ingredients ?? null,
+            smokiness: product.smokiness ?? existingData.smokiness ?? null,
+            smokinessLabel: product.smokinessLabel ?? existingData.smokinessLabel ?? null,
+            region: product.region ?? existingData.region ?? null,
+            ean: product.ean || existingData.ean || '',
+            acids: product.acids ?? existingData.acids ?? null,
+            sugar: product.sugar ?? existingData.sugar ?? null,
+            energy: product.energy ?? existingData.energy ?? null,
+            createdAt: existingData.createdAt || now,
+            updatedAt: now,
           });
           updated++;
         } else {
-          // Insert: set both timestamps
           batch.set(ref, {
             ...product,
-            createdAt: Timestamp.now(),
-            updatedAt: Timestamp.now(),
+            createdAt: now,
+            updatedAt: now,
           });
           added++;
         }
@@ -338,6 +431,29 @@ export class FirestoreService {
       ...store,
       updatedAt: Timestamp.now(),
     });
+  }
+
+  /**
+   * Upsert multiple stores in Firestore batches
+   */
+  async upsertStores(stores: Store[]): Promise<void> {
+    const BATCH_SIZE = 500;
+    const now = Timestamp.now();
+
+    for (let i = 0; i < stores.length; i += BATCH_SIZE) {
+      const batch = this.db.batch();
+      const chunk = stores.slice(i, i + BATCH_SIZE);
+
+      for (const store of chunk) {
+        const ref = this.db.collection('stores').doc(store.id);
+        batch.set(ref, {
+          ...store,
+          updatedAt: now,
+        });
+      }
+
+      await batch.commit();
+    }
   }
 
   // ============== Availability ==============

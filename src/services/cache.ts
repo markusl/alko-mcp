@@ -1,5 +1,5 @@
 import { LRUCache } from 'lru-cache';
-import type { Product } from '../types/index.js';
+import type { Product, ProductSearchResult } from '../types/index.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -9,7 +9,7 @@ type AnyObject = Record<string, any>;
  */
 export class CacheService {
   private productCache: LRUCache<string, Product>;
-  private searchCache: LRUCache<string, Product[]>;
+  private searchCache: LRUCache<string, ProductSearchResult>;
   private statsDataCache: LRUCache<string, AnyObject>;
 
   constructor(options: {
@@ -23,7 +23,7 @@ export class CacheService {
       ttl: options.productTtl || 1000 * 60 * 60, // 1 hour default
     });
 
-    this.searchCache = new LRUCache<string, Product[]>({
+    this.searchCache = new LRUCache<string, ProductSearchResult>({
       max: options.searchMaxSize || 500,
       ttl: options.searchTtl || 1000 * 60 * 15, // 15 minutes default
     });
@@ -56,12 +56,12 @@ export class CacheService {
     return JSON.stringify(filters, Object.keys(filters).sort());
   }
 
-  getSearchResults(filters: Record<string, unknown>): Product[] | undefined {
+  getSearchResults(filters: Record<string, unknown>): ProductSearchResult | undefined {
     const key = this.createSearchKey(filters);
     return this.searchCache.get(key);
   }
 
-  setSearchResults(filters: Record<string, unknown>, results: Product[]): void {
+  setSearchResults(filters: Record<string, unknown>, results: ProductSearchResult): void {
     const key = this.createSearchKey(filters);
     this.searchCache.set(key, results);
   }
